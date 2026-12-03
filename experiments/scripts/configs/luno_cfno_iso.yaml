@@ -38,13 +38,6 @@ tasks:
       val_calib_frac: 0.8
       # Как в lifting-конфиге: одно число проб -- метрики сравнимы.
       diag_hutchinson: 32
-      # У Iso пробы общие для всех кандидатов грида: 32 JVP на сэмпл при любом
-      # размере грида; вся калибровочная часть val (~37 сэмплов).
-      calib_max_samples: 0
-      calib_grid_min: -4.0
-      calib_grid_max: 12.0
-      calib_grid_size: 49
-      calib_objective: nll
     source:
       location: huggingface
       format: concat_thewell_hdf5

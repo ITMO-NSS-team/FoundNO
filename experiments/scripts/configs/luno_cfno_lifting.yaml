@@ -44,15 +44,6 @@ tasks:
       # Сэмплов в val/test мало (десятки): 32 пробы, шум std ~12 %. Одно число
       # на всех задачах и в Iso-конфиге -- метрики сравнимы.
       diag_hutchinson: 32
-      # При полном базисе дисперсия считается отдельными пробами на каждого
-      # кандидата: 25 x 32 = 800 JVP на сэмпл (~5 мин) -> 12 сэмплов (~1 ч);
-      # для двух скаляров (prior_prec, температура) хватает. Грид как в
-      # luno_turbo_inf.yaml: масштаб std задаёт температура.
-      calib_max_samples: 12
-      calib_grid_min: -2.0
-      calib_grid_max: 10.0
-      calib_grid_size: 25
-      calib_objective: nll
     source:
       location: huggingface
       format: concat_thewell_hdf5

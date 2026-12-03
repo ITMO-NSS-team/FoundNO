@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import torch
+import math
 
-from .progress import tqdm
+import torch
 
 # Порог "std близкий к нулю" ОТНОСИТЕЛЬНО масштаба сигнала: пиксель считается
 # валидным, если std >= STD_REL_FLOOR * scale (scale -- RMS сигнала этого поля).
@@ -69,81 +69,59 @@ def chi_squared_zero(pred_mean, pred_std, target, *, averaged=True):
     return torch.abs(chi_squared(pred_mean, pred_std, target, averaged=averaged) - 1)
 
 
-def evaluate_for_given_prior_arguments(
-    prob_predictive: callable,
-    prior_args: dict,
-    batch: dict,
-) -> torch.Tensor:
-    """NLL of the calibrated predictive at a fixed prior argument on one batch.
+# ----------------------------------------------------------------------------
+# Шумовой пол sigma_n^2 (после delta по evidence, до конформного lambda)
+# ----------------------------------------------------------------------------
 
-    ``batch`` must contain ``input`` (model input) and ``target`` (supervised output),
-    matching luno experiments' loader batches.
+# Сетка sigma_n^2 по каналу: scale_c^2 * 10^g, плюс кандидат 0 (без пола).
+# scale_c -- std нормализатора канала (raw-единицы), поэтому сетка не зависит
+# от масштаба поля.
+NOISE_GRID_LOG10 = (-10.0, 1.0, 111)
+
+
+class NoiseFloorAccumulator:
+    """Подбор поканального шумового пола по гауссову NLL на калибровочной части.
+
+    Предиктивная дисперсия ``var = std_epi^2 + sigma_n,c^2``; ``sigma_n,c^2``
+    минимизирует средний по элементам канала NLL
+    ``0.5 r^2 / var + 0.5 log var`` при фиксированном ``delta``. Суммы копятся
+    по сетке на лету (без хранения полей). Кандидат 0 при ``std_epi = 0``
+    даёт ``inf`` и проигрывает сам.
     """
-    out = prob_predictive(batch["input"])
-    return nll_gaussian(out["pred_mean"], out["pred_std"], batch["target"])
 
+    def __init__(self, scale_c: torch.Tensor, grid_log10=NOISE_GRID_LOG10):
+        lo, hi, n = grid_log10
+        rel = torch.cat([torch.zeros(1, dtype=torch.float64),
+                         torch.logspace(lo, hi, int(n), dtype=torch.float64)])
+        # (C, G): кандидаты по каналу.
+        self.grid = scale_c.double().cpu().reshape(-1, 1) ** 2 * rel.reshape(1, -1)
+        self.nll = torch.zeros_like(self.grid)
+        self.count = torch.zeros(self.grid.shape[0], dtype=torch.float64)
 
-def grid_search(
-    range_values,
-    objective: callable,
-    patience: int = 5,
-    maximize: bool = False,
-    progress: bool = False,
-    desc: str = "grid_search",
-) -> tuple:
-    """Grid search with early stopping after ``patience`` non-improving steps.
+    def add(self, mean_raw, std_raw, target_raw, n_channels: int) -> None:
+        r2 = (mean_raw.double().reshape(n_channels, -1)
+              - target_raw.double().reshape(n_channels, -1)) ** 2
+        v = std_raw.double().reshape(n_channels, -1) ** 2
+        grid = self.grid.to(r2.device)
+        for j in range(grid.shape[1]):
+            var = v + grid[:, j:j + 1]
+            el = 0.5 * r2 / var + 0.5 * torch.log(var)
+            el = torch.where(torch.isnan(el), torch.full_like(el, float("inf")), el)
+            self.nll[:, j] += el.sum(dim=1).cpu()
+        self.count += r2.shape[1]
 
-    Returns ``(best_value, best_index)``.
-    """
-    best_value = -torch.inf if maximize else torch.inf
-    best_idx: int = 0
-    bad = 0
-    bar = tqdm(
-        total=len(range_values), desc=f"[{desc}]", unit="val", leave=False
-    ) if progress else None
-    try:
-        for i, value in enumerate(range_values):
-            val = float(objective(value))
-            improved = val > best_value if maximize else val < best_value
-            if improved:
-                best_value = val
-                best_idx = i
-                bad = 0
-            else:
-                bad += 1
-                if bad >= patience:
-                    return best_value, best_idx
-            if bar is not None:
-                bar.update(1)
-    finally:
-        if bar is not None:
-            bar.close()
-    return best_value, best_idx
-
-
-def optimize_prior_prec(
-    prob_predictive: callable,
-    data: dict,
-    prior_prec_min: float = -3.0,
-    prior_prec_max: float = 3.0,
-    grid_size: int = 50,
-    patience: int = 5,
-    verbose: bool = True,
-) -> dict:
-    """Calibrate the scalar prior precision on a log10 grid of the NLL objective."""
-    grid = torch.logspace(prior_prec_min, prior_prec_max, grid_size, base=10.0)
-
-    def objective(prec):
-        return evaluate_for_given_prior_arguments(
-            prob_predictive, {"prior_prec": prec}, data
-        )
-
-    best_value, best_idx = grid_search(
-        grid,
-        objective,
-        patience=patience,
-        maximize=False,
-    )
-    if verbose:
-        print(f"[calibrate] best prior_prec={grid[best_idx].item():.6e}, nll={best_value:.6e}")
-    return {"prior_prec": grid[best_idx]}
+    def result(self) -> dict:
+        if not bool((self.count > 0).all()):
+            raise ValueError("NoiseFloorAccumulator: нет ни одного сэмпла.")
+        nll = self.nll / self.count.reshape(-1, 1) + 0.5 * math.log(2.0 * math.pi)
+        best = nll.argmin(dim=1)
+        rows = torch.arange(nll.shape[0])
+        n_grid = nll.shape[1]
+        return {
+            "noise_var": self.grid[rows, best].tolist(),
+            "nll": nll[rows, best].tolist(),
+            "nll_without_floor": nll[:, 0].tolist(),
+            # Оптимум на верхнем крае сетки -- пол доминирует над std (или сетку
+            # пора расширить).
+            "at_upper_edge": [int(b) == n_grid - 1 for b in best],
+        }

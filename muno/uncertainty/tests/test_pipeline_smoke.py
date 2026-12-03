@@ -50,8 +50,7 @@ def env(tiny, monkeypatch):
         ggn_target="last-block", jv_mode="forward", prefix_cache=True,
         ggn_method="randomized", ggn_oversample=4, ggn_power_iter=2, max_rank=4,
         max_num_samples=3, ggn_sample_batch=1, vjp_chunk=8, kfac_mc=4,
-        diag_hutchinson=64, calib_max_samples=0, calib_grid_min=-2.0,
-        calib_grid_max=2.0, calib_grid_size=7, fwd_batch=16,
+        diag_hutchinson=64, evidence_data="train", fwd_batch=16,
     )
     return args, data_processor, out_normalizer
 
@@ -71,15 +70,12 @@ def _run(tiny, env, **overrides):
             fwd_batch=args.fwd_batch, matvec_cls=setup.matvec_cls, bind=setup.bind,
         )
     torch.manual_seed(0)
-    prior = run.calibrate_prior_prec(
-        args, setup.model_fn, setup.w0, terms, setup.wrapper, data_processor,
-        out_normalizer, calib, setup.affine, objective_name="nll",
-        fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls,
-        bind=setup.bind, kfac=setup.kfac,
+    prior = run.calibrate_prior_evidence(
+        args, setup.model_fn, setup.w0, terms, train, data_processor,
+        out_normalizer,
     )
     x, y = calib[0][0]["x"], calib[0][0]["y"]
-    cov = ((terms, prior["prior_prec"]) if setup.kfac is not None
-           else run.create_luno_cov(terms, prior))
+    cov = run.make_weight_cov(terms, prior, setup.kfac)
     torch.manual_seed(1)
     with torch.no_grad():
         mean, std = run._batch_predictive_stats(
@@ -239,11 +235,12 @@ def test_iso_runs_end_to_end(tiny, env, tmp_path):
     assert run.method_from_terms(setup.target, terms) == "lastblock_iso"
 
     calib = _fake_pipeline(tiny, 2, seed=5)
-    prior = run.calibrate_prior_prec(
-        args, setup.model_fn, setup.w0, terms, setup.wrapper, data_processor,
-        out_normalizer, calib, setup.affine, objective_name="nll",
-        fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls, bind=setup.bind,
+    prior = run.calibrate_prior_evidence(
+        args, setup.model_fn, setup.w0, terms, _fake_pipeline(tiny, 3, seed=1),
+        data_processor, out_normalizer,
     )
+    # Без кривизны evidence по delta вырождено -> ML-оценка prior по весам.
+    assert prior["evidence"]["method"] == "weights-ml"
     x, y = calib[0][0]["x"], calib[0][0]["y"]
     cov = run.create_luno_cov(terms, prior)
     with torch.no_grad():
@@ -280,43 +277,3 @@ def test_shipped_config_is_valid():
         a = run.apply_task_overrides(args, t)
         assert a.ggn_target == "lifting", t["name"]
     assert run.run_method_label(args, list(enumerate(tasks))) == "lifting"
-
-
-def test_calibration_ignores_candidates_dropped_by_std_filter(tiny, env, monkeypatch):
-    """Регрессия (KFAC shear, 14.11): кандидат prior_prec, у которого фильтр std
-    отбросил ВСЕ элементы, давал objective = 0.5·log 2π (константа) и выигрывал
-    у честных кандидатов, если их NLL > 0.92 (большая ошибка в сырых единицах).
-    Итог -- std ниже порога на всём тесте, valid 0 % и nll = nan."""
-    args, data_processor, out_normalizer = env
-    args = argparse.Namespace(**{**vars(args), "max_rank": 0,
-                                 "calib_grid_min": -4.0, "calib_grid_max": 16.0,
-                                 "calib_grid_size": 21})
-    setup = run.build_ggn_setup(
-        args, tiny.core, tiny.wrapper, tiny.w0, tiny.lifting, tiny.projection
-    )
-    terms = run.LowRankTerms(
-        U=torch.zeros(tiny.w0.numel(), 0, dtype=tiny.w0.dtype),
-        S=torch.zeros(0, dtype=tiny.w0.dtype),
-    )
-    # Шум 30 в сырых единицах: честный NLL ~ 0.5 + log 30 + 0.92 >> 0.92.
-    calib = _fake_pipeline(tiny, 2, seed=5)
-    g = torch.Generator().manual_seed(7)
-    for b in calib:
-        y = b[0]["y"]
-        b[0]["y"] = y + 30.0 * torch.randn(y.shape, dtype=y.dtype, generator=g)
-    prior = run.calibrate_prior_prec(
-        args, setup.model_fn, setup.w0, terms, setup.wrapper, data_processor,
-        out_normalizer, calib, setup.affine, objective_name="nll",
-        fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls, bind=setup.bind,
-    )
-    x, y = calib[0][0]["x"], calib[0][0]["y"]
-    with torch.no_grad():
-        _, std = run._batch_predictive_stats(
-            setup.model_fn, setup.w0, run.create_luno_cov(terms, prior), x,
-            out_normalizer, setup.wrapper.num_output_channels, affine=setup.affine,
-            fwd_batch=args.fwd_batch, diag_probes=args.diag_hutchinson,
-            jacobian_cls=setup.jacobian_cls, bind=setup.bind, out_shape=y.shape,
-        )
-    scale = torch.sqrt(torch.mean(y.double() ** 2))
-    frac = float(run.std_valid_mask(std, scale).double().mean())
-    assert frac > 0.99, (float(prior["prior_prec"]), frac)

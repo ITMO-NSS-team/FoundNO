@@ -33,7 +33,7 @@ def create_luno_cov(curv_est: LowRankTerms, prior_args: dict, params=None):
         )
         # Температура T: Sigma = T * (prec I + U S U^T)^{-1}. При полной
         # кривизне prior_prec влияет только на слабо определённые направления, и
-        # общий масштаб std задаёт T (см. calibrate_prior_prec). U не копируется.
+        # общий масштаб std задаёт T (из evidence, см. luno_torch.evidence). U не копируется.
         temp = prior_args.get("temperature")
         if temp is not None:
             temp = torch.as_tensor(temp, dtype=U.dtype, device=U.device)

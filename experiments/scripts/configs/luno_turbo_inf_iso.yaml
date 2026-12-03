@@ -39,13 +39,6 @@ tasks:
       # 16 проб на сэмпл -> ~3 с на сэмпл; вся оценка CFD (~7000 сэмплов
       # val+test) ~6 ч. Одно число на всех задачах CFD.
       diag_hutchinson: 16
-      # У Iso пробы общие для всех кандидатов грида (16 JVP на сэмпл при любом
-      # размере грида), поэтому грид частый и широкий; 128 сэмплов ~7 мин.
-      calib_max_samples: 128
-      calib_grid_min: -4.0
-      calib_grid_max: 12.0
-      calib_grid_size: 49
-      calib_objective: nll
     source:
       location: local
       format: hdf5
@@ -294,11 +287,6 @@ tasks:
       # Задачи shear flow дешёвые (единицы сэмплов в val/test): больше проб --
       # меньше шума std; одно число на всех задачах shear flow.
       diag_hutchinson: 50
-      calib_max_samples: 0
-      calib_grid_min: -4.0
-      calib_grid_max: 12.0
-      calib_grid_size: 49
-      calib_objective: nll
     source:
       location: huggingface
       format: concat_thewell_hdf5

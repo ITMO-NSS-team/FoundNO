@@ -48,13 +48,14 @@ from luno_torch.adapter import (
     split_wrapper,
 )
 from luno_torch.affine import AffineLastBlock, AffineLastBlockError, LastBlockSuffix
-from luno_torch.calibrate import (
-    STD_REL_FLOOR,
-    chi_squared,
-    nll_gaussian,
-    standardized_residual,
-    std_valid_mask,
+from luno_torch.calibrate import NoiseFloorAccumulator, std_valid_mask
+from luno_torch.conformal import (
+    calibrate_lambda,
+    functional_coverage,
+    min_calibration_size,
+    normalized_residuals,
 )
+from luno_torch.evidence import optimize_evidence
 from luno_torch.factory import create_luno_cov
 from metrics_uq import log_rmse_over_rmv, normalized_ause, reliability_bin_sums
 from luno_torch.ggn import (
@@ -110,10 +111,6 @@ PER_CHANNEL_PCT = (50, 75, 80, 90, 99)
 # Число бинов предсказанного std для ENCE и кривой надёжности (равные доли
 # пикселей внутри каждой пары (канал, t); на поле 128x128 -- ~1600 точек на бин).
 ENCE_BINS = 10
-# Калибровка сравнивает только кандидатов prior_prec, у которых фильтр std
-# оставил не меньше этой доли от максимального по гриду числа валидных
-# элементов (см. calibrate_prior_prec).
-CALIB_MIN_VALID_FRAC = 0.99
 
 # Те же квантили для |N(0, 1)| -- ориентиры идеально откалиброванного гаусса.
 GAUSS_ABS_QUANTILES = {50: 0.674, 75: 1.150, 80: 1.282, 90: 1.645, 99: 2.576}
@@ -237,7 +234,8 @@ def parse_args():
     p.add_argument("--ggn-sample-batch", type=int, default=4,
                    help="Сколько сэмплов держать на GPU одновременно при расчёте GGN.")
     p.add_argument("--val-calib-frac", type=float, default=0.8,
-                   help="Доля val, отдаваемая калибровке prior_prec. Остаток "
+                   help="Доля val, отдаваемая калибровке (шумовой пол + "
+                        "конформный lambda, см. --conformal-frac). Остаток "
                         "(1 - доля) идёт на валидацию с картинками и метриками "
                         "(Хатчинсон, см. --diag-hutchinson). Требует >= 2 сэмплов "
                         "в val, иначе ошибка.")
@@ -249,16 +247,37 @@ def parse_args():
                         "n_probe=16 это ~256x быстрее). 0 -- точный обратный путь, "
                         "≈369 с/сэмпл (на калибровке или val это десятки часов, "
                         "спросит подтверждение).")
-    p.add_argument("--calib-max-samples", type=int, default=0,
-                   help="Сколько сэмплов calib-loader реально уходит в калибровку "
-                        "prior_prec. 0 -- все (доля --val-calib-frac от val). "
-                        "Меньше всех -- только ради смоук-тестов.")
-    p.add_argument("--calib-grid-min", type=float, default=-3.0)
-    p.add_argument("--calib-grid-max", type=float, default=3.0)
-    p.add_argument("--calib-grid-size", type=int, default=50)
-    p.add_argument("--calib-objective", choices=["chi2", "nll"], default="nll",
-                   help="Objective калибровки: 'chi2' -- |chi_squared - 1| "
-                        "(дефолт, как в laplax), 'nll' -- NLL.")
+    # --- калибровка: delta (evidence) -> sigma_n^2 (NLL) -> lambda (конформно) ---
+    p.add_argument("--evidence-data", choices=["train", "ggn"], default="train",
+                   help="На каких функциях считается evidence для prior_prec: "
+                        "'train' -- весь train (GGN по --max-num-samples "
+                        "сэмплам масштабируется на N/N_s), 'ggn' -- только "
+                        "сэмплы GGN.")
+    p.add_argument("--noise-floor", choices=["calib", "none"], default="calib",
+                   help="Поканальный шумовой пол sigma_n^2 в предиктиве "
+                        "(var = std_epi^2 + sigma_n^2), подбирается по NLL на "
+                        "своей части val при фиксированном prior_prec. "
+                        "'none' -- без пола.")
+    # --- конформная калибровка (UQNO, arXiv:2402.01960) ---
+    p.add_argument("--conformal", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="После prior_prec конформно подобрать множитель "
+                        "lambda полосы mean ± lambda*std с гарантией "
+                        "P[доля покрытых точек < 1-alpha] <= delta (по каналам). "
+                        "Калибруется на отдельной части val (--conformal-frac).")
+    p.add_argument("--conformal-alpha", type=float, default=0.1,
+                   help="Допустимая доля непокрытых точек поля (alpha).")
+    p.add_argument("--conformal-delta", type=float, default=0.1,
+                   help="Допустимая доля функций, где покрыто < 1-alpha точек (delta).")
+    p.add_argument("--conformal-frac", type=float, default=0.5,
+                   help="Доля калибровочной части val (--val-calib-frac), "
+                        "отдаваемая конформной калибровке; остаток -- шумовому "
+                        "полу. Без шумового пола (--noise-floor none) конформной "
+                        "калибровке отдаётся вся калибровочная часть.")
+    p.add_argument("--conformal-hoeffding-share", type=float, default=0.5,
+                   help="Доля delta на поправку Хёфдинга t (покрытие как доля "
+                        "непрерывной области, как в статье). 0 -- без поправки "
+                        "(покрытие -- доля точек той же сетки).")
     p.add_argument("--no-progress", action="store_true",
                    help="Отключить прогресс-бары (tqdm).")
     return p.parse_args()
@@ -271,6 +290,13 @@ def parse_args():
 def _optional_str(value):
     """Необязательная строка: ``None`` остаётся ``None``, остальное -- ``str``."""
     return None if value is None else str(value)
+
+
+def _strict_bool(value):
+    """bool из yaml: только true/false (строка 'false' не должна стать True)."""
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"ожидался true/false, получено {value!r}")
 
 
 # Ключи, которые можно переопределять для отдельной задачи блоком ``luno:``
@@ -298,11 +324,13 @@ PER_TASK_LUNO_KEYS = {
     "prior_prec_source": _optional_str,
     "val_calib_frac": float,
     "diag_hutchinson": int,
-    "calib_max_samples": int,
-    "calib_grid_min": float,
-    "calib_grid_max": float,
-    "calib_grid_size": int,
-    "calib_objective": str,
+    "evidence_data": str,
+    "noise_floor": str,
+    "conformal": _strict_bool,
+    "conformal_alpha": float,
+    "conformal_delta": float,
+    "conformal_frac": float,
+    "conformal_hoeffding_share": float,
 }
 
 TASK_TYPES = ("in_distr", "out_distr")
@@ -324,7 +352,8 @@ _LUNO_KEY_CHOICES = {
     "ggn_target": ("last-block", "lifting"),
     "jv_mode": ("forward", "affine"),
     "ggn_method": ("randomized", "skerch", "kfac"),
-    "calib_objective": ("chi2", "nll"),
+    "evidence_data": ("train", "ggn"),
+    "noise_floor": ("calib", "none"),
 }
 
 
@@ -771,12 +800,16 @@ def build_ggn_setup(args, core, core_wrapper: TorchFNOWrapper | None,
 # ----------------------------------------------------------------------------
 
 def split_val_loaders(args, val_set):
-    """Режет val на две непересекающиеся части: калибровку и валидацию.
+    """Режет val на непересекающиеся части: калибровку и валидацию.
 
-    Калибровочная часть (``--val-calib-frac``) идёт в ``calibrate_prior_prec``,
-    остаток -- на метрики и качественные картинки. Обе части нужны, чтобы
-    решение о prior_prec не принималось на тех же сэмплах, на которых потом
-    считаются отчётные метрики.
+    Калибровочная часть делится ещё раз: голова -- шумовой пол ``sigma_n^2``,
+    хвост (``--conformal-frac``) -- конформный ``lambda``. ``prior_prec``
+    выбирается по evidence на train и val не трогает.
+    Возвращает ``(noise_loader | None, conformal_loader | None, val_eval_loader)``.
+
+    Калибровочная часть (``--val-calib-frac``) идёт на шумовой пол и конформный
+    ``lambda``, остаток -- на метрики и качественные картинки, чтобы решения
+    калибровки не принимались на тех же сэмплах, где считаются отчётные метрики.
 
     ВАЖНО: ``rmi.loadData`` возвращает СПИСОК датасетов по числу задач, а не сами
     сэмплы, поэтому ``len(val_set) == числу задач``. Настоящая длина сэмплов --
@@ -803,16 +836,46 @@ def split_val_loaders(args, val_set):
             f"калибровку={n_calib}, валидацию={n_val - n_calib}: обе части должны "
             "быть непустыми."
         )
-    print(f"[split] val={n_val} сэмплов -> калибровка={n_calib}, "
-          f"валидация={n_val - n_calib} (доля {frac})")
+    # Калибровочная часть: [шумовой пол | conformal], затем eval. Части не
+    # пересекаются: sigma_n^2 подобран на своей, и скоры конформной части
+    # обменяемы с тестовыми. prior_prec (evidence) val не использует.
+    use_noise = getattr(args, "noise_floor", "none") != "none"
+    use_conf = bool(getattr(args, "conformal", False))
+    n_conf = 0
+    if use_conf and use_noise:
+        cfrac = args.conformal_frac
+        if not 0.0 < cfrac < 1.0:
+            raise ValueError(f"--conformal-frac должен быть в (0, 1), получено {cfrac}")
+        n_conf = int(cfrac * n_calib)
+        if n_conf < 1 or n_calib - n_conf < 1:
+            raise ValueError(
+                f"Калибровочная часть val ({n_calib} сэмплов) не делится на "
+                f"шумовой пол и конформную (доля {cfrac}): обе должны быть "
+                "непустыми. Поднимите val, --noise-floor none или --no-conformal."
+            )
+    elif use_conf:
+        n_conf = n_calib
+    n_noise = n_calib - n_conf if use_noise else 0
+    if not use_noise and not use_conf:
+        print(f"[split] ни шумового пола, ни конформной калибровки: "
+              f"{n_calib} калибровочных сэмплов val не используются.")
+    print(f"[split] val={n_val} сэмплов -> шумовой пол={n_noise}, "
+          f"конформная={n_conf}, валидация={n_val - n_calib} (доля {frac})")
 
-    calib_loader = DataLoader(
-        dataset=Subset(val_mp, list(range(n_calib))), batch_size=1, shuffle=False
-    )
+    noise_loader = conformal_loader = None
+    if n_noise:
+        noise_loader = DataLoader(
+            dataset=Subset(val_mp, list(range(n_noise))), batch_size=1, shuffle=False
+        )
+    if n_conf:
+        conformal_loader = DataLoader(
+            dataset=Subset(val_mp, list(range(n_calib - n_conf, n_calib))),
+            batch_size=1, shuffle=False,
+        )
     val_eval_loader = DataLoader(
         dataset=Subset(val_mp, list(range(n_calib, n_val))), batch_size=1, shuffle=False
     )
-    return calib_loader, val_eval_loader
+    return noise_loader, conformal_loader, val_eval_loader
 
 
 def load_task_adapters(args, task_idx, asset_cache):
@@ -854,7 +917,7 @@ def build_task_pipeline(args, cfg, task_idx, model_config, core, asset_cache,
     ``rmi.loadData([cfg])`` возвращает датасеты одной задачи, поэтому ключ
     в батчах снова ``0`` и весь per-task код продолжает работать с ``sample[0]``.
     out_distr не калибруется, поэтому весь её val идёт на оценку
-    (``calib_loader = None``).
+    (``noise_loader = conformal_loader = None``).
     """
     lifting, projection = load_task_adapters(args, task_idx, asset_cache)
 
@@ -866,9 +929,11 @@ def build_task_pipeline(args, cfg, task_idx, model_config, core, asset_cache,
         shuffle=False,
     )
     if in_distr:
-        calib_loader, val_eval_loader = split_val_loaders(args, val_set)
+        noise_loader, conformal_loader, val_eval_loader = split_val_loaders(
+            args, val_set
+        )
     else:
-        calib_loader = None
+        noise_loader = conformal_loader = None
         val_eval_loader = DataLoader(
             dataset=MultiPhysicsDataset(list(val_set)), batch_size=1, shuffle=False
         )
@@ -896,7 +961,8 @@ def build_task_pipeline(args, cfg, task_idx, model_config, core, asset_cache,
         "lifting": model_liftings[0],
         "projection": model_projections[0],
         "train_loader": train_loader,
-        "calib_loader": calib_loader,
+        "noise_loader": noise_loader,
+        "conformal_loader": conformal_loader,
         "val_eval_loader": val_eval_loader,
         "test_loader": test_loader,
         "loader_channels": loader_channels,
@@ -1123,10 +1189,13 @@ def _batch_predictive_stats(model_fn, w0, weight_cov, x, out_normalizer,
                             num_output_channels, affine, mode="forward",
                             fwd_batch=4, vjp_chunk=64, diag_probes=0,
                             jacobian_cls=LastFNOBlockWeightJacobian,
-                            bind=None, out_shape=None, kfac=None):
+                            bind=None, out_shape=None, kfac=None, noise_var=None):
     """(mean_raw, std_raw) для одного входного тензора x в raw-пространстве.
 
-    При ``kfac`` (KFACLastBlock) ``weight_cov`` -- пара ``(KFACTerms, prior_prec)``.
+    При ``kfac`` (KFACLastBlock) ``weight_cov`` -- ``(KFACTerms, prior_prec)``
+    или ``(KFACTerms, prior_prec, temperature)`` (см. :func:`make_weight_cov`).
+    ``noise_var`` -- поканальный шумовой пол ``sigma_n^2`` (raw, форма ``(C,)``):
+    ``std = sqrt(std_epi^2 + sigma_n,c^2)``.
 
     ``out_shape`` -- форма выхода модели ``(B, C_out, ...)``; у регрессии она
     совпадает с формой target, поэтому вызывающий код передаёт её готовой и
@@ -1136,13 +1205,15 @@ def _batch_predictive_stats(model_fn, w0, weight_cov, x, out_normalizer,
         with torch.no_grad():
             out_shape = model_fn(x, w0).shape
     if kfac is not None:
-        terms, prior_prec = weight_cov
+        terms, prior_prec = weight_cov[0], weight_cov[1]
+        temperature = weight_cov[2] if len(weight_cov) > 2 else 1.0
         mean_norm, var = kfac.mean_and_var(
             x, terms, [float(prior_prec)], n_probe=diag_probes, chunk=fwd_batch,
         )
-        return raw_from_normalized(
-            mean_norm, torch.sqrt(var[0]), out_normalizer, out_shape
+        mean_raw, std_raw = raw_from_normalized(
+            mean_norm, torch.sqrt(var[0] * temperature), out_normalizer, out_shape
         )
+        return mean_raw, add_noise_floor(std_raw, noise_var, out_shape)
     fn, state = bind(x) if bind is not None else (model_fn, x)
     jac = jacobian_cls(
         fn,
@@ -1164,236 +1235,238 @@ def _batch_predictive_stats(model_fn, w0, weight_cov, x, out_normalizer,
     finally:
         jac._release_vjp()
     std_norm = torch.sqrt(var_norm)
-    return raw_from_normalized(mean_norm, std_norm, out_normalizer, out_shape)
+    mean_raw, std_raw = raw_from_normalized(mean_norm, std_norm, out_normalizer,
+                                            out_shape)
+    return mean_raw, add_noise_floor(std_raw, noise_var, out_shape)
 
 
-def calibrate_prior_prec(args, model_fn, w0, low_rank, wrapper, data_processor,
-                         out_normalizer, val_loader, affine, objective_name="chi2",
-                         mode="forward", fwd_batch=4,
-                         jacobian_cls=LastFNOBlockWeightJacobian, bind=None,
-                         kfac=None, temperature=False):
-    """Калибровка scalar prior_prec на сэмплах калибровочной части val.
+def add_noise_floor(std_raw, noise_var, out_shape):
+    """``sqrt(std^2 + sigma_n,c^2)`` с broadcasting по оси канала (ось 1)."""
+    if noise_var is None:
+        return std_raw
+    n_ch = out_shape[1]
+    nv = torch.as_tensor(noise_var, device=std_raw.device).to(std_raw.dtype)
+    s = std_raw.reshape(out_shape[0], n_ch, -1)
+    return torch.sqrt(s ** 2 + nv.reshape(1, n_ch, 1)).reshape(-1)
 
-    ``temperature=True`` (полная GGN лифтинга): вместе с ``prior_prec``
-    подбирается температура ``T``, ``Sigma = T (prec I + G)^{-1}``. При полной
-    кривизне ``prior_prec`` влияет только на слабо определённые направления,
-    и общий масштаб std ему не подвластен. Для NLL оптимальная ``T`` при
-    фиксированном кандидате -- в замкнутом виде, ``T* = mean(r²/σ²)`` по
-    валидным элементам, поэтому лишних проходов нет: кандидат оценивается по
-    NLL при своей ``T*``. Только для ``objective="nll"`` (при ``chi2``
-    температура делает chi2 = 1 у любого кандидата).
 
-    Путь оценки дисперсии выбирается по стоимости: общие пробы ``(A, B, W)``
-    стоят ``k + n_probe`` JVP на сэмпл (``k`` -- столбцов ``U``), пробы на
-    кандидата -- ``n_grid * n_probe``. При полном базисе (``k = d``) второй
-    дешевле; шум ``Z`` общий для всех кандидатов (common random numbers).
+def make_weight_cov(low_rank, prior_args, kfac=None):
+    """Ковариация весов для ``_batch_predictive_stats`` по ``prior_args``.
 
-    ``val_loader`` здесь -- калибровочная часть val (см. ``--val-calib-frac``);
-    сколько из неё реально взять, решает ``--calib-max-samples`` (0 -- все).
-    Остаток val идёт на валидацию с метриками и картинками, поэтому решение о
-    ``prior_prec`` не принимается на тех же сэмплах, на которых считаются
-    отчётные метрики.
-
-    Цикл инвертирован относительно ``grid_search``: сэмпл снаружи, грид внутри.
-    От ``prior_prec`` зависит только ``scalar``/``coeff`` (O(k)), а ``J@Z``,
-    ``J@U``, ``U^T Z`` и ``diag(JJ^T)`` -- нет, поэтому пробы считаются один раз
-    на сэмпл и переиспользуются для всех кандидатов; иначе каждый из
-    ``len(grid)`` кандидатов оплачивал бы свой прогон по сэмплам. Побочный
-    эффект -- никакого early-stop: цель считается по всему гриду целиком и
-    берётся точный ``argmin``.
-
-    ``objective_name``: "chi2" -- |chi_squared - 1| (как дефолт в laplax),
-    "nll" -- negative log-likelihood. Обе складываются как суммы по ВАЛИДНЫМ
-    элементам и делятся на их число (пер-кандидат: маска зависит от std, а std
-    масштабируется sqrt(prior_prec)). Невалидные элементы (std==0/nan и
-    near-zero, см. ``std_valid_mask``) отбрасываются, иначе objective определялся
-    бы десятком дегенеративных пикселей. Итог усредняется по элементам всех
-    сэмплов, а не по сэмплам.
+    Низкоранговая/полная GGN и Iso: ``create_luno_cov`` (температура -- внутри).
+    KFAC: тройка ``(terms, prior_prec, temperature)`` -- дисперсия KFAC-сэмплера
+    умножается на температуру в ``_batch_predictive_stats``.
     """
-    n_total = len(val_loader.dataset)
-    n_calib = n_total if args.calib_max_samples <= 0 else min(
-        args.calib_max_samples, n_total
-    )
-    n_probe = args.diag_hutchinson
-
-    grid = torch.logspace(
-        args.calib_grid_min, args.calib_grid_max, args.calib_grid_size, base=10.0
-    )
-    # cov строится по кандидату, а не по сэмплу: linverse переиспользует тот же
-    # low_rank.U, поэтому все объекты держат один и тот же буфер (0.55 ГиБ при
-    # rank 5) и весят O(k) каждый.
-    # KFAC: ковариация в пространстве весов не строится вовсе, дисперсию по
-    # всему гриду разом отдаёт kfac.mean_and_var (общий шум на всех кандидатах).
     if kfac is not None:
-        if n_probe <= 0:
-            raise SystemExit("--ggn-method kfac требует --diag-hutchinson > 0.")
-        covs = [None] * len(grid)
-    else:
-        covs = [create_luno_cov(low_rank, {"prior_prec": p}) for p in grid]
-    n_grid = len(covs)
-    if temperature and objective_name != "nll":
-        raise SystemExit(
-            "Калибровка с температурой (полная GGN лифтинга) поддерживает только "
-            "--calib-objective nll: при chi2 температура делает chi2 = 1 у любого "
-            "кандидата prior_prec."
-        )
-    k_cols = 0 if kfac is not None else int(low_rank.U.shape[1])
-    per_candidate = (kfac is None and n_probe > 0
-                     and k_cols + n_probe > n_grid * n_probe)
-    _print_mem("calib_covs", w0.device)
-    # Суммы по ВАЛИДНЫМ элементам на кандидата: r²/σ² (chi2), log σ и их число.
-    # NLL собирается из них в конце (с температурой или без).
-    chi2_acc = torch.zeros(n_grid, dtype=torch.float64, device=w0.device)
-    logstd_acc = torch.zeros(n_grid, dtype=torch.float64, device=w0.device)
-    # Число ВАЛИДНЫХ по std элементов на кандидата грида: std масштабируется
-    # sqrt(prior_prec), поэтому маска (и знаменатель objective) у кандидатов
-    # разные. Элементы с std==0/nan и near-zero std отбрасываются -- иначе
-    # objective определяется десятком дегенеративных пикселей.
-    n_valid_acc = torch.zeros(n_grid, dtype=torch.float64, device=w0.device)
-    n_elem_total = 0
-    num_output_channels = wrapper.num_output_channels
-    how = f"Хатчинсон n_probe={n_probe}" if n_probe > 0 else "точный обратный путь"
-    if per_candidate:
-        how += f", пробы на кандидата ({n_grid * n_probe} JVP/сэмпл вместо {k_cols + n_probe})"
-    if temperature:
-        how += ", + температура"
-    print(f"\n[calibrate] prior_prec: {n_calib}/{n_total} сэмплов calib-loader, "
-          f"{n_grid} кандидатов грида, objective={objective_name}, {how}, "
-          f"fwd_batch={fwd_batch}")
+        return (low_rank, prior_args["prior_prec"],
+                float(prior_args.get("temperature") or 1.0))
+    return create_luno_cov(low_rank, prior_args)
 
-    bar = tqdm(total=n_calib, desc="[calibrate] сэмплы", unit="smp", leave=False)
-    try:
-        for sample in iter_samples(val_loader, n_calib):
+
+def noise_var_of(prior_args, device=None):
+    """Поканальный шумовой пол ``sigma_n^2`` (raw) из ``prior_args`` или ``None``."""
+    nv = (prior_args or {}).get("noise_var")
+    if nv is None:
+        return None
+    return torch.as_tensor(nv, dtype=torch.float64, device=device)
+
+
+def normalized_target(target_raw, out_normalizer):
+    """Target в нормированном пространстве выхода модели (обратное к raw_from_normalized)."""
+    norm = out_normalizer.normalizers[0]
+    return (target_raw - norm.mean) / (norm.std + norm.eps)
+
+
+def channel_scale(out_normalizer, out_shape):
+    """std нормализатора по каналам (raw-единицы), форма ``(C,)``."""
+    norm = out_normalizer.normalizers[0]
+    scale = (norm.std + norm.eps) * torch.ones(out_shape, dtype=torch.float64,
+                                               device=norm.std.device)
+    return scale.reshape(out_shape[0], out_shape[1], -1)[0, :, 0]
+
+
+def train_residual_stats(args, model_fn, w0, train_loader, data_processor,
+                         out_normalizer):
+    """Сумма квадратов остатков на сэмплах GGN (нормированное пространство).
+
+    Те же первые ``--max-num-samples`` train-сэмплов, на которых строится GGN
+    (лоадер без shuffle), -- нужны evidence для шума правдоподобия ``sigma^2``.
+    Только forward, без якобианов.
+    """
+    resid_sq, n_obs, n_smp = 0.0, 0, 0
+    with torch.no_grad():
+        for sample in iter_samples(train_loader, args.max_num_samples):
             sample = preprocess_sample(data_processor, sample)
-            x = sample[0]["x"]
-            target_raw = sample[0]["y"]
-            target = target_raw.reshape(-1)
-            # Форма выхода модели совпадает с формой target (регрессия поле в
-            # поле), поэтому отдельный forward ради неё не нужен.
-            out_shape = target_raw.shape
-            jac = var_grid = None
-            if kfac is None:
-                fn, state = bind(x) if bind is not None else (model_fn, x)
-                jac = jacobian_cls(
-                    fn, state, w0, affine=affine, mode=mode, fwd_batch=fwd_batch,
-                    num_output_channels=num_output_channels,
-                    vjp_chunk=args.vjp_chunk,
+            x, y = sample[0]["x"], sample[0]["y"]
+            f = model_fn(x, w0).reshape(-1).double()
+            y_n = normalized_target(y, out_normalizer).reshape(-1).double()
+            if f.numel() != y_n.numel():
+                raise RuntimeError(
+                    f"evidence: размер выхода ({f.numel()}) != target ({y_n.numel()})."
                 )
-            A = B = W = None
-            try:
-                # fx == f(x, w0) уже ПЛОСКИЙ (см. _flat_fn), а нормализатору
-                # нужна форма (B, C_out, ...) для поканального broadcasting --
-                # она берётся из target выше.
-                if kfac is not None:
-                    mean_norm, var_grid = kfac.mean_and_var(
-                        x, low_rank, grid, n_probe=n_probe, chunk=fwd_batch,
+            resid_sq += float(((f - y_n) ** 2).sum())
+            n_obs += f.numel()
+            n_smp += 1
+    return resid_sq, n_obs, n_smp
+
+
+def calibrate_prior_evidence(args, model_fn, w0, low_rank, train_loader,
+                             data_processor, out_normalizer):
+    """Шаг 1: prior precision ``delta`` по evidence линеаризованного Лапласа.
+
+    Критерий не связан с покрытием (MacKay 1992; Immer et al. 2021; Antorán et
+    al. 2022), см. :mod:`luno_torch.evidence`. ``delta`` и шум правдоподобия
+    ``sigma^2`` -- совместный максимум evidence на ``N`` train-функциях
+    (``--evidence-data train``: GGN по ``N_s`` сэмплам масштабируется на
+    ``N / N_s``; ``ggn``: ``N = N_s``). В параметризацию
+    ``Sigma = T (p I + G)^{-1}`` переводится как ``p = delta/a``, ``T = 1/a``.
+    """
+    resid_sq, n_obs, n_s = train_residual_stats(
+        args, model_fn, w0, train_loader, data_processor, out_normalizer
+    )
+    if isinstance(low_rank, KFACTerms) and low_rank.n_samples != n_s:
+        print(f"[evidence] ВНИМАНИЕ: KFAC-факторы по {low_rank.n_samples} "
+              f"сэмплам, остатки -- по {n_s}; N_s берётся из факторов.")
+    if isinstance(low_rank, KFACTerms):
+        n_s = low_rank.n_samples
+    n_train = len(train_loader.dataset)
+    n_data = n_train if args.evidence_data == "train" else n_s
+    ev = optimize_evidence(low_rank, w0.detach(), resid_sq, n_obs,
+                           n_scale=n_data / n_s)
+    ev.update({"n_ggn_samples": n_s, "n_data": n_data,
+               "evidence_data": args.evidence_data})
+    if ev["method"] == "weights-ml":
+        print(f"[evidence] кривизны нет (Iso): evidence по delta вырождено, "
+              f"delta = d/||theta||^2 = {ev['delta']:.6e} (ML-оценка prior по весам)")
+    else:
+        sat = ev["gamma_saturation"]
+        print(f"[evidence] N={n_data} функций (GGN по {n_s}), d={ev['d']:,}, "
+              f"||theta||^2={ev['theta_sq']:.4e}: delta={ev['delta']:.6e}, "
+              f"sigma^2={ev['sigma2']:.4e} (норм.), gamma={ev['gamma']:.2f} из "
+              f"{ev['rank']} направлений с кривизной, log Z={ev['log_evidence']:.6e}")
+        print(f"[evidence] -> prior_prec={ev['prior_prec']:.6e}, "
+              f"temperature={ev['temperature']:.6e}")
+        if sat > 0.95 and ev["rank"] < ev["d"]:
+            print(f"[evidence] ВНИМАНИЕ: gamma/rank={sat:.3f} ~ 1 -- данные "
+                  f"определяют все {ev['rank']} направлений GGN, и delta "
+                  f"ограничен рангом аппроксимации (поднимите --max-rank).")
+    return {
+        "prior_prec": torch.as_tensor(ev["prior_prec"], dtype=w0.dtype,
+                                      device=w0.device),
+        "temperature": ev["temperature"],
+        "evidence": ev,
+    }
+
+
+def calibrate_noise_floor(args, model_fn, w0, low_rank, prior_args, wrapper,
+                          data_processor, out_normalizer, loader, affine,
+                          mode="forward", fwd_batch=4,
+                          jacobian_cls=LastFNOBlockWeightJacobian, bind=None,
+                          kfac=None):
+    """Шаг 2: поканальный шумовой пол ``sigma_n^2`` при фиксированном ``delta``.
+
+    ``var = std_epi^2 + sigma_n,c^2``, ``sigma_n,c^2`` -- минимум гауссова NLL
+    на своей части val (не пересекается с конформной). Покрытие не
+    используется. Возвращает словарь с ``noise_var`` (raw, по каналам).
+    """
+    cov = make_weight_cov(low_rank, prior_args, kfac)
+    n = len(loader.dataset)
+    print(f"\n[noise] шумовой пол: {n} сэмплов")
+    acc = None
+    bar = tqdm(total=n, desc="[noise] сэмплы", unit="smp", leave=False)
+    try:
+        with torch.no_grad():
+            for sample in iter_samples(loader, n):
+                sample = preprocess_sample(data_processor, sample)
+                x, target_raw = sample[0]["x"], sample[0]["y"]
+                mean_raw, std_raw = _batch_predictive_stats(
+                    model_fn, w0, cov, x, out_normalizer,
+                    wrapper.num_output_channels, affine=affine, mode=mode,
+                    fwd_batch=fwd_batch, vjp_chunk=args.vjp_chunk,
+                    diag_probes=args.diag_hutchinson, jacobian_cls=jacobian_cls,
+                    bind=bind, out_shape=target_raw.shape, kfac=kfac,
+                )
+                n_ch = target_raw.shape[1]
+                if acc is None:
+                    acc = NoiseFloorAccumulator(
+                        channel_scale(out_normalizer, target_raw.shape)
                     )
-                else:
-                    mean_norm = jac.fx.reshape(-1)
-                if mean_norm.numel() != target.numel():
-                    raise RuntimeError(
-                        f"Размер выхода модели ({mean_norm.numel()}) не совпал с "
-                        f"target ({target.numel()}, форма {tuple(target_raw.shape)})."
-                    )
-                scale = torch.sqrt(torch.mean(target.double() ** 2))
-                Z = None
-                if per_candidate:
-                    Z = torch.empty(w0.numel(), n_probe, dtype=w0.dtype,
-                                    device=w0.device).bernoulli_(0.5).mul_(2).sub_(1)
-                elif kfac is None and n_probe > 0:
-                    A, B, W = sample_congruence_probes(jac, covs[0].U, n_probe)
-                for i, cov in enumerate(covs):
-                    if kfac is not None:
-                        var_norm = var_grid[i]
-                    elif per_candidate:
-                        var_norm = _var_of_congruence_hutchinson(jac, cov, n_probe, Z=Z)
-                    elif n_probe > 0:
-                        var_norm = var_from_congruence_probes(A, B, W, cov)
-                    else:
-                        var_norm = var_of_congruence(jac, cov)
-                    std_norm = torch.sqrt(var_norm)
-                    mean_raw, std_raw = raw_from_normalized(
-                        mean_norm, std_norm, out_normalizer, out_shape
-                    )
-                    valid = std_valid_mask(std_raw, scale)
-                    sr = standardized_residual(mean_raw, std_raw, target)
-                    valid = valid & torch.isfinite(sr)
-                    n_valid = int(valid.sum())
-                    if n_valid == 0:
-                        continue
-                    sr_v = sr[valid].double()
-                    std_v = std_raw[valid].double()
-                    chi2_acc[i] += (sr_v ** 2).sum()
-                    logstd_acc[i] += std_v.log().sum()
-                    n_valid_acc[i] += n_valid
-                n_elem_total += target.numel()
-            finally:
-                # Граф forward-замыкания (model_fn, x) держится за self, а в
-                # точном пути -- ещё и обратный граф. Освобождаем сразу: сам jac
-                # подавится привязкой в начале следующей итерации.
-                if jac is not None:
-                    jac._release_vjp()
-            bar.update(1)
+                acc.add(mean_raw, std_raw, target_raw, n_ch)
+                bar.update(1)
     finally:
         bar.close()
+    if acc is None:
+        raise SystemExit("[noise] калибровочная часть val пуста.")
+    out = acc.result()
+    out["samples"] = n
+    print("[noise] sigma_n^2 по каналам (raw): "
+          + ", ".join(f"{v:.4e}" for v in out["noise_var"])
+          + "; NLL с полом / без: "
+          + ", ".join(f"{a:.4f}/{b:.4f}" for a, b in
+                      zip(out["nll"], out["nll_without_floor"])))
+    if any(out["at_upper_edge"]):
+        print("[noise] ВНИМАНИЕ: оптимум на верхнем крае сетки -- пол "
+              "доминирует над эпистемическим std.")
+    return out
 
-    if not n_elem_total:
-        raise SystemExit(
-            f"Калибровка не увидела ни одного сэмпла: len(calib_loader.dataset)="
-            f"{n_total}, --calib-max-samples={args.calib_max_samples}."
-        )
-    n_valid_safe = n_valid_acc.clamp_min(1.0)
-    half_log_2pi = 0.5 * math.log(2.0 * math.pi)
-    temps = None
-    if objective_name == "chi2":
-        objective = (chi2_acc / n_valid_safe - 1.0).abs()
-    elif temperature:
-        # NLL(T) = 0.5 chi2/T + 0.5 log T + mean log σ + const -> T* = mean chi2.
-        temps = chi2_acc / n_valid_safe
-        objective = 0.5 + 0.5 * temps.log() + logstd_acc / n_valid_safe + half_log_2pi
-    else:
-        objective = (0.5 * chi2_acc + logstd_acc) / n_valid_safe + half_log_2pi
-    # Кандидаты, у которых фильтр std отбросил заметную часть элементов,
-    # нельзя сравнивать с остальными: их objective считается по другому
-    # (смещённому) набору точек, а при n_valid == 0 вырождается в константу
-    # (0.5·log 2π для NLL) и может «выиграть» у честных кандидатов с тяжёлым
-    # хвостом chi2. Сравниваем только кандидатов, сохранивших почти все
-    # элементы, которые сохраняет лучший по покрытию кандидат.
-    max_valid = float(n_valid_acc.max())
-    if max_valid <= 0:
-        raise SystemExit(
-            f"Калибровка: ни у одного кандидата prior_prec нет валидных по std "
-            f"элементов (std < {STD_REL_FLOOR:g}·RMS(target) везде). Сдвиньте "
-            f"calib_grid_min вниз."
-        )
-    eligible = n_valid_acc >= CALIB_MIN_VALID_FRAC * max_valid
-    n_excluded = int((~eligible).sum())
-    objective = torch.where(eligible, objective,
-                            torch.full_like(objective, float("inf")))
-    if not bool(torch.isfinite(objective[eligible]).all()):
-        raise RuntimeError(
-            f"Objective калибровки не конечен ({objective.tolist()}, "
-            f"n_calib={n_calib}, n_probe={n_probe}): var неотрицателен по "
-            f"построению при n_probe>0, поэтому дело в target или в std."
-        )
-    if n_excluded:
-        print(f"[calibrate] исключено {n_excluded}/{n_grid} кандидатов: фильтр "
-              f"std отбросил у них > {100 * (1 - CALIB_MIN_VALID_FRAC):g}% "
-              f"элементов (обычно -- слишком большой prior_prec)")
-    best_idx = int(objective.argmin())
-    best_prec = grid[best_idx]
-    out = {"prior_prec": best_prec, "objective": objective_name,
-           "samples": n_calib, "diag_probes": n_probe}
-    t_str = ""
-    if temps is not None:
-        out["temperature"] = float(temps[best_idx])
-        t_str = f", temperature={out['temperature']:.6e}"
-    edge = (" -- ВНИМАНИЕ: оптимум на краю грида, расширьте "
-            "calib_grid_min/calib_grid_max"
-            if best_idx in (0, n_grid - 1) else "")
-    print(f"[calibrate] best prior_prec={best_prec.item():.6e}{t_str}, "
-          f"{objective_name}={float(objective[best_idx]):.6e} "
-          f"(на {n_calib} сэмплах, {n_grid} кандидатов){edge}")
+
+def calibrate_conformal(args, model_fn, w0, low_rank, prior_args, wrapper,
+                        data_processor, out_normalizer, loader, affine,
+                        mode="forward", fwd_batch=4,
+                        jacobian_cls=LastFNOBlockWeightJacobian, bind=None,
+                        kfac=None):
+    """Конформный множитель ``lambda`` полосы ``mean ± lambda*std`` (UQNO).
+
+    Риск-контролирующая гарантия arXiv:2402.01960 (Eq. 3) по каждому каналу:
+    ``P[доля покрытых точек канала < 1 - alpha] <= delta``. Std берётся из
+    LUNO при уже подобранном ``prior_prec`` (роль ``E(a)`` статьи), скоры --
+    ``k``-е порядковые статистики ``|остаток|/std`` калибровочных функций,
+    ``lambda`` -- их конформный квантиль (см. :mod:`luno_torch.conformal`).
+    Std -- полный предиктив: эпистемический (``delta`` по evidence) плюс
+    шумовой пол ``sigma_n^2``, если он подобран.
+
+    ``loader`` -- конформная часть val, не пересекающаяся с калибровкой
+    ``prior_prec``. При Хатчинсоне std шумный, но шум независим между
+    сэмплами, поэтому скоры калибровки и теста остаются обменяемыми.
+    """
+    cov = make_weight_cov(low_rank, prior_args, kfac)
+    noise_var = noise_var_of(prior_args, w0.device)
+    n = len(loader.dataset)
+    alpha, delta = args.conformal_alpha, args.conformal_delta
+    print(f"\n[conformal] {n} сэмплов, alpha={alpha}, delta={delta}, "
+          f"доля delta на Хёфдинга={args.conformal_hoeffding_share}")
+    ratios = []
+    bar = tqdm(total=n, desc="[conformal] сэмплы", unit="smp", leave=False)
+    try:
+        with torch.no_grad():
+            for sample in iter_samples(loader, n):
+                sample = preprocess_sample(data_processor, sample)
+                x = sample[0]["x"]
+                target_raw = sample[0]["y"]
+                mean_raw, std_raw = _batch_predictive_stats(
+                    model_fn, w0, cov, x, out_normalizer,
+                    wrapper.num_output_channels, affine=affine, mode=mode,
+                    fwd_batch=fwd_batch, vjp_chunk=args.vjp_chunk,
+                    diag_probes=args.diag_hutchinson, jacobian_cls=jacobian_cls,
+                    bind=bind, out_shape=target_raw.shape, kfac=kfac,
+                    noise_var=noise_var,
+                )
+                ratios.append(normalized_residuals(
+                    mean_raw, std_raw, target_raw, target_raw.shape[1]
+                ).float().cpu())
+                bar.update(1)
+    finally:
+        bar.close()
+    out = calibrate_lambda(ratios, alpha, delta, args.conformal_hoeffding_share)
+    lam = out["lambda"]
+    print(f"[conformal] m={out['m_min']} точек/канал, t={out['t']:.3e}, "
+          f"delta_cal={out['delta_cal']:.4g}, lambda по каналам: "
+          + ", ".join(f"{v:.4g}" for v in lam))
+    if any(math.isinf(v) for v in lam):
+        print(f"[conformal] ВНИМАНИЕ: lambda = inf -- калибровочных функций "
+              f"{out['n']} < {out['n_min']}, нужных при delta_cal="
+              f"{out['delta_cal']:.4g}. Поднимите val/--conformal-frac или delta.")
+    out["scores"] = out["scores"].tolist()
     return out
 
 
@@ -1640,12 +1713,10 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
     ``save_images=False`` -- не писать PNG. ``diag_probes`` -- число проб
     Хатчинсона для ``diag(J Sigma J^T)``; 0 -- точный обратный режим.
     """
-    if kfac is not None:
-        if diag_probes <= 0:
-            raise SystemExit("--ggn-method kfac требует --diag-hutchinson > 0.")
-        cov = (low_rank, prior_args["prior_prec"])
-    else:
-        cov = create_luno_cov(low_rank, prior_args)
+    if kfac is not None and diag_probes <= 0:
+        raise SystemExit("--ggn-method kfac требует --diag-hutchinson > 0.")
+    cov = make_weight_cov(low_rank, prior_args, kfac)
+    noise_var = noise_var_of(prior_args, w0.device)
 
     # Поканальные накопители создаются на первом сэмпле (число каналов
     # известно только по выходу). Суммы по сэмплам -- float64 на CPU.
@@ -1657,6 +1728,10 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
     rel_std2 = rel_err2 = rel_count = None
     cfg_sums = {}  # {(имя, c): сумма по сэмплам}
     n_samples = 0
+    # Конформная полоса mean ± lambda*std: по каналу копим покрытие, число
+    # функций с покрытием >= 1-alpha и среднюю ширину.
+    conformal = prior_args.get("conformal")
+    conf_cov = conf_pass = conf_bw = None
 
     output_prefix = None
     if output_dir is not None and save_images:
@@ -1676,7 +1751,7 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
                 model_fn, w0, cov, x, out_normalizer, wrapper.num_output_channels,
                 affine=affine, mode=mode, fwd_batch=fwd_batch, vjp_chunk=args.vjp_chunk,
                 diag_probes=diag_probes, jacobian_cls=jacobian_cls,
-                bind=bind, out_shape=out_shape, kfac=kfac,
+                bind=bind, out_shape=out_shape, kfac=kfac, noise_var=noise_var,
             )
             n_ch = out_shape[1]
             m_c = mean_raw.reshape(n_ch, -1).double()
@@ -1699,6 +1774,26 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
             ch["rmse"] += torch.sqrt(torch.mean((m_c - y_c) ** 2, dim=1)).cpu()
             ch["std_mean"] += torch.nanmean(s_c, dim=1).cpu()
             n_samples += 1
+
+            if conformal is not None:
+                lam = torch.tensor(conformal["lambda"], dtype=torch.float64,
+                                   device=s_c.device)
+                if lam.numel() != n_ch:
+                    raise RuntimeError(
+                        f"[eval:{task_name}] conformal lambda на {lam.numel()} "
+                        f"каналов, а у выхода {n_ch} каналов."
+                    )
+                cov_c = functional_coverage(
+                    normalized_residuals(m_c, s_c, y_c, n_ch), lam
+                ).cpu()
+                bw_c = torch.nanmean(lam[:, None] * s_c, dim=1).cpu()
+                passed = (cov_c >= 1.0 - conformal["alpha"]).double()
+                if conf_cov is None:
+                    conf_cov, conf_pass, conf_bw = cov_c, passed, bw_c
+                else:
+                    conf_cov += cov_c
+                    conf_pass += passed
+                    conf_bw += bw_c
 
             pred = {0: mean_raw.reshape(out_shape)}
             band = {0: std_raw.reshape(out_shape)}
@@ -1764,6 +1859,16 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
         base[f"luno_valid_percent_{key}"] = 100.0 * n_valid / n_elem
         base[f"luno_dropped_elements_{key}"] = int(n_elem - n_valid)
 
+    # Конформная полоса: среднее покрытие, доля функций с покрытием >= 1-alpha
+    # (метрика "calibration percentage" статьи; цель -- >= 1-delta) и ширина.
+    conf_metrics = {}
+    if conf_cov is not None:
+        for c, key in enumerate(keys):
+            conf_metrics[f"luno_conf_lambda_{key}"] = float(conformal["lambda"][c])
+            conf_metrics[f"luno_conf_coverage_{key}"] = float(conf_cov[c]) / n_samples
+            conf_metrics[f"luno_conf_calib_pct_{key}"] = 100.0 * float(conf_pass[c]) / n_samples
+            conf_metrics[f"luno_conf_bandwidth_{key}"] = float(conf_bw[c]) / n_samples
+
     # Квантили sqrt(chi2) по каналу: среднее по сэмплам (inf сохраняется, nan
     # пропускается, см. mean_non_nan).
     ch_pct = {}
@@ -1825,6 +1930,7 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
     metrics = {
         **cfg_metrics,
         **base,
+        **conf_metrics,
         **ch_pct,
         **ch_t_pct,
         **ause,
@@ -1851,6 +1957,16 @@ def evaluate_luno(args, loader, model_fn, w0, low_rank, prior_args, wrapper,
               f"std_mean={base[f'luno_std_mean_{key}']:.4e} "
               f"valid={base[f'luno_valid_percent_{key}']:.2f}% | "
               f"sqrt_chi2 {pct}{extra}")
+    if conf_metrics:
+        a, d = conformal["alpha"], conformal["delta"]
+        print(f"[eval:{task_name}] конформная полоса mean ± lambda*std "
+              f"(alpha={a}, delta={d}; цель: calib_pct >= {100 * (1 - d):.0f}%):")
+        for key in keys:
+            print(f"[eval:{task_name}]   {key}: "
+                  f"lambda={conf_metrics[f'luno_conf_lambda_{key}']:.4g} "
+                  f"coverage={conf_metrics[f'luno_conf_coverage_{key}']:.4f} "
+                  f"calib_pct={conf_metrics[f'luno_conf_calib_pct_{key}']:.1f}% "
+                  f"bandwidth={conf_metrics[f'luno_conf_bandwidth_{key}']:.4e}")
     print(f"[eval:{task_name}] только в файле: по (канал, t) -- "
           f"luno_sqrt_chi2_{{канал}}_t{{tt}}_p{{q}}, luno_ence_{{канал}}_t{{tt}}, "
           f"luno_ause_{{канал}}_t{{tt}}, "
@@ -1875,8 +1991,8 @@ def confirm_exact_diag(args, pipeline):
     """
     if args.diag_hutchinson > 0:
         return
-    calib = pipeline["calib_loader"]
-    n_calib = len(calib.dataset) if calib is not None else 0
+    n_calib = sum(len(pipeline[k].dataset) for k in ("noise_loader", "conformal_loader")
+                  if pipeline.get(k) is not None)
     n_val = len(pipeline["val_eval_loader"].dataset)
     n_test = len(pipeline["test_loader"].dataset)
     n_all = n_calib + n_val + n_test
@@ -2334,16 +2450,26 @@ def _out_distr_prior_args(plan, w0):
         "prior_prec": torch.as_tensor(
             float(calib["prior_prec"]), dtype=DTYPE, device=w0.device
         ),
-        "objective": calib.get("calib_objective"),
-        "samples": 0,
-        "diag_probes": plan.args.diag_hutchinson,
     }
     if calib.get("temperature") is not None:
         prior_args["temperature"] = float(calib["temperature"])
+    # Шумовой пол in_distr-задачи (если подбирался).
+    if (calib.get("noise_floor") or {}).get("noise_var") is not None:
+        prior_args["noise_var"] = calib["noise_floor"]["noise_var"]
+        prior_args["noise_floor"] = calib["noise_floor"]
+    if calib.get("evidence") is not None:
+        prior_args["evidence"] = calib["evidence"]
+    # Конформный lambda in_distr-задачи (если она его считала). Вне
+    # распределения гарантия покрытия не действует -- метрики показывают,
+    # насколько она нарушается.
+    if calib.get("conformal") is not None:
+        prior_args["conformal"] = calib["conformal"]
     print(f"[prior_prec] из {plan.calib_path}: "
           f"prior_prec={float(calib['prior_prec']):.6e}"
           + (f", temperature={prior_args['temperature']:.6e}"
-             if "temperature" in prior_args else ""))
+             if "temperature" in prior_args else "")
+          + (f", sigma_n^2={prior_args['noise_var']}"
+             if "noise_var" in prior_args else ""))
     return prior_args
 
 
@@ -2431,19 +2557,34 @@ def run_one_task(plan, model_config, core, wrapper, w0,
             full_sampled=setup.full_sampled, jacobian_cls=setup.jacobian_cls,
         )
 
-        # --- калибровка на сэмплах калибровочной части val (доля --val-calib-frac) ---
-        # Память здесь -- единственное, что отличает дешёвую калибровку от OOM:
-        # один прогон прямого режима стоит ~fwd_batch * активации сети, и если
-        # GGN оставил после себя буферы, места на него может не хватить.
+        # --- калибровка: delta (evidence на train) -> sigma_n^2 -> lambda ---
+        # 1) prior_prec по evidence линеаризованной модели: критерий не смотрит
+        #    на покрытие и не трогает val.
         _print_mem("before_calibrate", device)
-        prior_args = calibrate_prior_prec(
-            args, model_fn, w0, low_rank, wrapper, data_processor,
-            data_processor.out_normalizer, pipeline["calib_loader"], affine,
-            objective_name=args.calib_objective, mode=args.jv_mode,
-            fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls,
-            bind=setup.bind, kfac=setup.kfac,
-            temperature=setup.full_sampled and args.max_rank != 0,
+        prior_args = calibrate_prior_evidence(
+            args, model_fn, w0, low_rank, pipeline["train_loader"],
+            data_processor, data_processor.out_normalizer,
         )
+        # 2) шумовой пол sigma_n^2 при фиксированном delta (NLL на своей части val).
+        if pipeline.get("noise_loader") is not None:
+            noise = calibrate_noise_floor(
+                args, model_fn, w0, low_rank, prior_args, wrapper,
+                data_processor, data_processor.out_normalizer,
+                pipeline["noise_loader"], affine, mode=args.jv_mode,
+                fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls,
+                bind=setup.bind, kfac=setup.kfac,
+            )
+            prior_args["noise_floor"] = noise
+            prior_args["noise_var"] = noise["noise_var"]
+        # 3) конформный lambda на отдельной части val (UQNO).
+        if pipeline.get("conformal_loader") is not None:
+            prior_args["conformal"] = calibrate_conformal(
+                args, model_fn, w0, low_rank, prior_args, wrapper,
+                data_processor, data_processor.out_normalizer,
+                pipeline["conformal_loader"], affine, mode=args.jv_mode,
+                fwd_batch=args.fwd_batch, jacobian_cls=setup.jacobian_cls,
+                bind=setup.bind, kfac=setup.kfac,
+            )
         shared[task_idx] = (low_rank, prior_args)
     elif plan.source == "run":
         # GGN и prior_prec in_distr-задачи ЭТОГО прогона (она шла раньше).
@@ -2527,19 +2668,25 @@ def run_one_task(plan, model_config, core, wrapper, w0,
         "uq_method": method_from_terms(setup.target, low_rank),
         "w0_dim": int(w0.numel()),
         "prior_prec": prior_args["prior_prec"].item(),
-        # Температура (только полная GGN лифтинга): Sigma = T (prec I + G)^{-1}.
+        # Sigma = T (prior_prec I + G)^{-1}: prior_prec = delta/a, T = 1/a из
+        # evidence (a = N/N_s / (2 sigma^2)), см. luno_torch.evidence.
         "temperature": (float(prior_args["temperature"])
                         if prior_args.get("temperature") is not None else None),
+        # Evidence: delta, sigma^2 правдоподобия, gamma, log Z, N и N_s.
+        "evidence": prior_args.get("evidence"),
+        # Шумовой пол: noise_var (raw, по каналам), NLL с полом и без.
+        "noise_floor": prior_args.get("noise_floor"),
         "prior_prec_source": prior_prec_source,
         # Откуда out_distr взяла GGN и prior_prec: имя in_distr-задачи прогона
         # или путь к её luno_results.pkl; у in_distr -- None.
         "calib_from": plan.peer if plan.source == "run" else plan.calib_path,
         "ggn_reused": ggn_reused,
         "shared_from_task_idx": shared_from,
-        "calib_objective": prior_args.get("objective", args.calib_objective),
-        "calib_samples": prior_args["samples"],
-        "calib_diag_probes": prior_args["diag_probes"],
-        "calib_max_samples": args.calib_max_samples if in_distr else None,
+        "calib_method": "evidence+noise_floor+conformal",
+        "calib_diag_probes": args.diag_hutchinson,
+        # Конформная калибровка (UQNO): lambda по каналам, alpha, delta, t,
+        # скоры калибровочных функций; у out_distr -- унаследованная.
+        "conformal": prior_args.get("conformal"),
         "val": val_metrics,
         "test": test_metrics,
         "max_rank": args.max_rank,

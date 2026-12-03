@@ -88,8 +88,7 @@ def test_lifting_pipeline_end_to_end(tiny, monkeypatch, tmp_path):
     args = argparse.Namespace(
         ggn_target="lifting", jv_mode="forward", prefix_cache=True,
         ggn_method="randomized", max_rank=10, ggn_mc=0, max_num_samples=4,
-        vjp_chunk=8, diag_hutchinson=32, calib_max_samples=0,
-        calib_grid_min=-3.0, calib_grid_max=6.0, calib_grid_size=10, fwd_batch=8,
+        vjp_chunk=8, diag_hutchinson=32, evidence_data="ggn", fwd_batch=8,
         ggn_checkpoint=None,
     )
     setup = run.build_ggn_setup(args, tiny.core, None, None, tiny.lifting, tiny.projection)
@@ -105,16 +104,16 @@ def test_lifting_pipeline_end_to_end(tiny, monkeypatch, tmp_path):
     assert run.method_from_terms(setup.target, terms) == "lifting"
 
     calib = _fake_pipeline(tiny, 3, seed=5)
-    prior = run.calibrate_prior_prec(
-        args, setup.model_fn, setup.w0, terms, setup.wrapper, dp, out_normalizer,
-        calib, None, objective_name="nll", fwd_batch=args.fwd_batch,
-        jacobian_cls=setup.jacobian_cls, temperature=True,
+    prior = run.calibrate_prior_evidence(
+        args, setup.model_fn, setup.w0, terms, pipeline["train_loader"], dp,
+        out_normalizer,
     )
-    assert prior["temperature"] > 0
-    # После температуры средний chi2 на calib ~ 1 (по построению T* = mean chi2;
-    # здесь -- со свежим шумом Хатчинсона, поэтому допуск широкий).
+    ev = prior["evidence"]
+    # Полная GGN: evidence определена, температура = 1/a = 2 sigma^2 (N = N_s).
+    assert ev["method"] == "evidence" and prior["temperature"] > 0
+    assert abs(prior["temperature"] - 2.0 * ev["sigma2"]) < 1e-12 * prior["temperature"] + 1e-15
+    assert 0 < ev["gamma"] < ev["d"]
     cov = create_luno_cov(terms, prior)
-    chi2 = []
     for b in calib:
         x, y = b[0]["x"], b[0]["y"]
         with torch.no_grad():
@@ -123,16 +122,7 @@ def test_lifting_pipeline_end_to_end(tiny, monkeypatch, tmp_path):
                 affine=None, fwd_batch=8, diag_probes=64,
                 jacobian_cls=setup.jacobian_cls, out_shape=y.shape,
             )
-        chi2.append((((mean - y.reshape(-1)) / std) ** 2).mean())
-    assert 0.5 < float(torch.stack(chi2).mean()) < 2.0
-
-    # chi2-objective с температурой -- понятная ошибка.
-    with pytest.raises(SystemExit, match="nll"):
-        run.calibrate_prior_prec(
-            args, setup.model_fn, setup.w0, terms, setup.wrapper, dp, out_normalizer,
-            calib, None, objective_name="chi2", fwd_batch=8,
-            jacobian_cls=setup.jacobian_cls, temperature=True,
-        )
+        assert torch.isfinite(std).all() and bool((std > 0).all())
 
     # Низкоранговый чекпойнт для лифтинга игнорируется, без права счёта -- None.
     import pickle
