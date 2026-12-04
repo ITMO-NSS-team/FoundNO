@@ -44,7 +44,8 @@ class SyntheticMuno:
         torch.manual_seed(seed)
         cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
         n_dim = len(n_modes)
-        self.in_channels, self.grid, self.dtype = in_channels, tuple(grid), dtype
+        self.in_channels, self.out_channels = in_channels, out_channels
+        self.grid, self.dtype = tuple(grid), dtype
         self.device = torch.device(device)
         self.lifting = ChannelMLP(
             in_channels=in_channels, out_channels=hidden_channels,
