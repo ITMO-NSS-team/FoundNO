@@ -14,35 +14,40 @@ from muno.agents.spatial_communication import (
 )
 
 
+def clear_grid_cache(module):
+    from neuralop.layers.embeddings import GridEmbedding2D, GridEmbeddingND
+
+    for child in module.modules():
+        if isinstance(child, (GridEmbedding2D, GridEmbeddingND)):
+            child._grid = None
+            child._res = None
+
+
 class TaskOperator(nn.Module):
     def __init__(self, lifting, core, projection):
         super().__init__()
+        if not isinstance(lifting, nn.Module) or not isinstance(projection, nn.Module):
+            raise TypeError("lifting and projection must be nn.Module")
+        if core is not None and not isinstance(core, nn.Module):
+            raise TypeError("core must be nn.Module or None")
+
         self.lifting = lifting
         self.core = core
         self.projection = projection
-        self._clear_grid_cache()
-
-    def _clear_grid_cache(self):
-        from neuralop.layers.embeddings import (
-            GridEmbedding2D,
-            GridEmbeddingND,
-        )
-
-        for module in self.modules():
-            if isinstance(
-                module,
-                (GridEmbedding2D, GridEmbeddingND),
-            ):
-                module._grid = None
-                module._res = None
+        clear_grid_cache(self)
 
     def _apply(self, fn, recurse=True):
         super()._apply(fn, recurse=recurse)
-        self._clear_grid_cache()
+        clear_grid_cache(self)
         return self
 
-    def forward(self, x):
-        return self.projection(self.core(self.lifting(x)))
+    def forward(self, x, *, core=None):
+        if core is not None and self.core is not None:
+            raise ValueError("The operator already owns a core")
+        active_core = self.core if core is None else core
+        if active_core is None:
+            raise ValueError("An external core is required")
+        return self.projection(active_core(self.lifting(x)))
 
 
 @dataclass(frozen=True)
@@ -249,6 +254,13 @@ class SpatialAgentSystem(nn.Module):
 
         return self
 
+    def predict_operator(self, x, *, core=None):
+        if core is None:
+            return self.operator(x)
+        if not isinstance(self.operator, TaskOperator):
+            raise TypeError("External core requires TaskOperator")
+        return self.operator(x, core=core)
+
     def _prepare_layout(self, x):
         if (
             self.layout is None
@@ -290,6 +302,7 @@ class SpatialAgentSystem(nn.Module):
         rounds=1,
         relaxation=1.0,
         record_history=False,
+        core=None,
     ):
         if mode not in self.MODES:
             raise ValueError(f"Unknown mode: {mode}")
@@ -320,10 +333,13 @@ class SpatialAgentSystem(nn.Module):
             self.layout,
         )
 
+        def apply_operator(observation):
+            return self.predict_operator(observation, core=core)
+
         states = [
             agent.initialize(
                 observation,
-                self.operator,
+                apply_operator,
                 self.out_channels,
             )
             for agent, observation in zip(

@@ -1,0 +1,100 @@
+# Каталог результатов. Каждый запуск создаёт отдельную папку.
+output_dir: D:/FoundNO_test_runs/spatial_agents_multitask
+
+data:
+  # Исходный запуск MUNO:
+  # run_metadata.json, checkpoints/ и normalizers/.
+  # Для содержательных экспериментов указать полноценный предобученный MUNO.
+  run_dir: D:/FoundNO_test_runs/pretrain_mode_test_1_epochs_20261007_161719
+
+  seed: 42
+
+  # Число примеров КАЖДОЙ задачи на одном шаге.
+  # Подбатчи разных задач не объединяются в один тензор.
+  batch_size: 1
+
+  # without_replacement: повторные перемешанные проходы.
+  # with_replacement: первый перемешанный проход,
+  # затем дополнение короткой выборки случайными примерами с возвращением.
+  sampling: without_replacement
+
+  # Должно соответствовать нормализации исходного эксперимента.
+  normalization_eps: 0.0000001
+
+  # Общие ограничения числа примеров.
+  # Индивидуальные limits ниже переопределяют соответствующие значения.
+  limits: {train: 1, val: 1, test: 1}
+
+  # Имена должны точно совпадать с задачами в run_metadata.json.
+  tasks:
+    pdebench_2d_reacdiff:
+      limits: {train: 3}
+
+    poseidon_ns:
+      limits: {train: 2}
+
+    thewell_turbulent_radiative_layer_2d:
+      limits: {train: 1}
+
+experiment:
+  device: cuda
+
+  # true: обучаются общее ядро, преобразования задач и корректоры.
+  # false: оператор заморожен, обучаются только корректоры.
+  train_operator: true
+
+  # Обучение с сообщениями и последующая оценка тех же весов без сообщений.
+  variants: [learned_communication, learned_messages_disabled]
+
+  # Число уточнений прогноза. Это НЕ число физических временных шагов.
+  rounds: 2
+
+  # Исключить первое целевое состояние из loss и метрик.
+  # Индексация относится к подготовленной целевой последовательности.
+  time_start: 1
+
+  # Ширина полосы с каждой стороны интерфейса для пограничной метрики.
+  interface_width: 1
+
+  # Сила фиксированного согласования в режиме consensus.
+  # Не управляет обучаемым корректором.
+  relaxation: 1.0
+
+  # Если task_weights отсутствует, задачи имеют одинаковый вклад в loss.
+  # Для своих весов нужно перечислить ВСЕ выбранные задачи:
+  # task_weights:
+  #   pdebench_2d_reacdiff: 1.0
+  #   poseidon_ns: 1.0
+  #   thewell_turbulent_radiative_layer_2d: 1.0
+
+  system_options:
+    pdebench_2d_reacdiff:
+      grid: [2, 2]                 # Четыре пространственных агента.
+      halo: 4                      # Окружение по четыре точки.
+      periodic: [false, false]     # Не переносить точки через внешние края.
+      hidden_channels: 8           # Скрытые каналы корректора.
+      correction_scale: 1.0        # Множитель добавляемой поправки.
+
+    poseidon_ns:
+      grid: [2, 2]
+      halo: 4
+      periodic: [true, true]       # Периодическое окружение по двум осям.
+      hidden_channels: 8
+      correction_scale: 1.0
+
+    thewell_turbulent_radiative_layer_2d:
+      grid: [2, 2]
+      halo: 4
+      periodic: [false, false]
+      hidden_channels: 8
+      correction_scale: 1.0
+
+  training_options:
+    epochs: 2
+    learning_rate: 0.001
+    weight_decay: 0.0
+    gradient_clip: 1.0             # null отключает ограничение нормы.
+
+# false: сохранять таблицы и результаты без графиков.
+# {}: дополнительно строить графики с автоматическими именами каналов.
+plots: false

@@ -1,0 +1,18 @@
+output_dir: D:/FoundNO_test_runs/spatial_agents_multitask
+
+checkpoint:
+  run_dir: D:/FoundNO_test_runs/spatial_agents_multitask/multibenchmark_smoke_20261207T104441_936319Z
+  variant: learned_communication
+
+evaluation:
+  device: cuda
+  split: test
+  cases:
+    - name: with_messages
+      mode: with_messages
+      rounds: 2
+    - name: without_messages
+      mode: without_messages
+      rounds: 2
+
+plots: false

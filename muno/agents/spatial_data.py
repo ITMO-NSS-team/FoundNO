@@ -556,32 +556,36 @@ class SpatialDataAgent(nn.Module):
             prediction
         )
 
-    def load_operator(self, device="cpu"):
-        paths = (
-            f"lift_{self.task_index}.pt",
-            "core.pt",
-            f"proj_{self.task_index}.pt",
+    def _load_checkpoint_component(self, filename):
+        path = self.run_dir / "checkpoints" / filename
+        component = torch.load(
+            path,
+            map_location="cpu",
+            pickle_module=dill,
+            weights_only=False,
         )
+        if not isinstance(component, nn.Module):
+            raise TypeError(f"Checkpoint component must be nn.Module: {path}")
+        return component
 
-        parts = [
-            torch.load(
-                self.run_dir / "checkpoints" / name,
-                map_location="cpu",
-                pickle_module=dill,
-                weights_only=False,
-            )
-            for name in paths
-        ]
+    def load_core(self):
+        """Load the shared MUNO core on CPU."""
+        return self._load_checkpoint_component("core.pt")
 
-        if not all(
-            isinstance(part, nn.Module)
-            for part in parts
-        ):
-            raise TypeError(
-                "Checkpoint parts must be torch.nn.Module objects"
-            )
+    def load_task_transforms(self):
+        """Load this task's lifting and projection on CPU."""
+        lifting = self._load_checkpoint_component(
+            f"lift_{self.task_index}.pt"
+        )
+        projection = self._load_checkpoint_component(
+            f"proj_{self.task_index}.pt"
+        )
+        return lifting, projection
 
-        return TaskOperator(*parts).to(device).eval()
+    def load_operator(self, device="cpu"):
+        lifting, projection = self.load_task_transforms()
+        core = self.load_core()
+        return TaskOperator(lifting, core, projection).to(device).eval()
 
     def close(self):
         _close_source(self.source)
