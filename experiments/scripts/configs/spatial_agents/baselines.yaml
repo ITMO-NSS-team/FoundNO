@@ -1,0 +1,41 @@
+output_dir: D:/FoundNO_test_runs/spatial_agents
+
+data:
+  run_dir: D:/FoundNO_test_runs/pretrain_mode_test_1_epochs_20261007_161719
+  task_name: poseidon_ns
+  netcdf_engine: h5netcdf
+  normalization_eps: 0.0000001
+
+experiment:
+  device: cuda
+  seed: 42
+  rounds: 2
+  time_start: 1
+  interface_width: 1
+  relaxation: 1.0
+  variants: [global_pretrained, independent_pretrained, consensus_pretrained]
+
+  system_options:
+    grid: [2, 2]
+    halo: 4
+    periodic: [true, true]
+    hidden_channels: 8
+    correction_scale: 1.0
+    train_operator: false
+
+  loader_options:
+    batch_size: 1
+    limits:
+      train: 64
+      val: 16
+      test: 16
+
+  training_options:
+    epochs: 0
+    learning_rate: 0.001
+    weight_decay: 0.0
+    gradient_clip: 1.0
+
+plots:
+  channel_names: [velocity_x, velocity_y, tracer]
+  time_index: -1
