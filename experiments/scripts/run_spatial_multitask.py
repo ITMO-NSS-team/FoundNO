@@ -12,16 +12,16 @@ from experiments.scripts.run_spatial_agents import (
     environment_info, make_figures, make_training_figure,
     result_tables, write_csv, write_json,
 )
-from muno.agents.spatial_checkpoint import (
+from muno.agents.spatial_agents.spatial_checkpoint import (
     BASELINE_MODES, TRAINING_MODES, load_multitask_run,
     predict_multitask_batch, read_multitask_checkpoint,
     save_multitask_checkpoint, validate_checkpoint_data,
 )
-from muno.agents.spatial_experiment import _snapshot, seed_experiment
-from muno.agents.spatial_inference import resolve_mode
-from muno.agents.spatial_multitask_data import MultiTaskSpatialData
-from muno.agents.spatial_multitask_system import MultiTaskSpatialSystem
-from muno.agents.spatial_multitask_experiment import (
+from muno.agents.spatial_agents.spatial_experiment import _snapshot, seed_experiment
+from muno.agents.spatial_agents.spatial_inference import resolve_mode
+from muno.agents.spatial_agents.spatial_multitask_data import MultiTaskSpatialData
+from muno.agents.spatial_agents.spatial_multitask_system import MultiTaskSpatialSystem
+from muno.agents.spatial_agents.spatial_multitask_experiment import (
     evaluate_multitask, fit_multitask,
 )
 

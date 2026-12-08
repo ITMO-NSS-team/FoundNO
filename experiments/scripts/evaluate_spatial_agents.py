@@ -12,7 +12,7 @@ from experiments.scripts.run_spatial_agents import (
     save_report,
     write_json,
 )
-from muno.agents.spatial_inference import (
+from muno.agents.spatial_agents.spatial_inference import (
     evaluate_saved_run,
     load_spatial_run,
 )

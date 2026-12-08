@@ -4,10 +4,10 @@ from pathlib import Path
 
 import torch
 
-from muno.agents.spatial_experiment import _snapshot
-from muno.agents.spatial_inference import resolve_mode
-from muno.agents.spatial_multitask_data import MultiTaskSpatialData
-from muno.agents.spatial_multitask_system import MultiTaskSpatialSystem
+from muno.agents.spatial_agents.spatial_experiment import _snapshot
+from muno.agents.spatial_agents.spatial_inference import resolve_mode
+from muno.agents.spatial_agents.spatial_multitask_data import MultiTaskSpatialData
+from muno.agents.spatial_agents.spatial_multitask_system import MultiTaskSpatialSystem
 
 
 TRAINING_MODES = {

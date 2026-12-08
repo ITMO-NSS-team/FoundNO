@@ -1,0 +1,8 @@
+# Обучаются только корректоры без дополнительных сообщений перекрытия.
+extends: multibenchmark.yaml
+
+setup:
+  train_operator: false
+
+training:
+  mode: state_only

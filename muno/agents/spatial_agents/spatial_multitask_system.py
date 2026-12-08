@@ -3,7 +3,7 @@ from pathlib import Path
 
 from torch import nn
 
-from muno.agents.spatial_system import (
+from muno.agents.spatial_agents.spatial_system import (
     SpatialAgentSystem,
     TaskOperator,
     clear_grid_cache,

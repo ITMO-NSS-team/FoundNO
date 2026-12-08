@@ -1,0 +1,45 @@
+# Только оценка. Обновления весов отсутствуют.
+action: evaluate
+device: auto
+output_dir: D:/FoundNO_test_runs/temporal_agents
+
+# Укажите путь здесь либо передайте --checkpoint.
+checkpoint: null
+
+# Необязательно, для переноса на другой компьютер:
+# setup_overrides:
+#   run_dir: /новый/путь/к/исходному/эксперименту/MUNO
+#   file_paths: {}
+#   netcdf_engine: h5netcdf
+
+# Без переопределений используются сохранённые цепочки и выборки.
+# После правки runner здесь можно менять только:
+# time_selection, chains.val/test и trajectory_limits.val/test.
+data_overrides: {}
+
+evaluation:
+  split: test
+  batch_size: 1
+  task_weights: null
+
+  # {} использует стандартные параметры TemporalMetrics:
+  # relative_floor=1e-8, threshold=0.5, threshold_reduction=max.
+  # Можно задать параметры отдельно для каждой задачи,
+  # как в multibenchmark.yaml.
+  metrics_options_by_task: {}
+
+  variants:
+    with_messages:
+      mode: overlap_messages
+      rounds: 1
+      apply_correction: true
+
+    without_messages:
+      mode: state_only
+      rounds: 1
+      apply_correction: true
+
+    operator_only:
+      mode: state_only
+      rounds: 1
+      apply_correction: false

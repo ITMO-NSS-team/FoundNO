@@ -1,0 +1,7 @@
+# Обучение оператора на свободном последовательном прогнозе.
+# Корректоры отключены.
+extends: multibenchmark.yaml
+
+training:
+  mode: state_only
+  apply_correction: false

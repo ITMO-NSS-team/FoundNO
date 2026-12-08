@@ -14,8 +14,8 @@ import yaml
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from muno.agents.spatial_data import SpatialDataAgent
-from muno.agents.spatial_experiment import run_comparison
+from muno.agents.spatial_agents.spatial_data import SpatialDataAgent
+from muno.agents.spatial_agents.spatial_experiment import run_comparison
 
 
 def write_json(path, value):
@@ -421,7 +421,7 @@ def environment_info(device):
         except PackageNotFoundError:
             packages[name] = None
 
-    import muno.agents.spatial_experiment as experiment_module
+    import muno.agents.spatial_agents.spatial_experiment as experiment_module
 
     source_dir = Path(experiment_module.__file__).parent
     paths = [

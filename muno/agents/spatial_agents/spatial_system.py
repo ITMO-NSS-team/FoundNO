@@ -3,11 +3,11 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from muno.agents.spatial_partition import (
+from muno.agents.spatial_agents.spatial_partition import (
     SpatialLayout,
     SpatialPartitionAgent,
 )
-from muno.agents.spatial_communication import (
+from muno.agents.spatial_agents.spatial_communication import (
     NeighborContext,
     SpatialCommunication,
     fixed_consensus,

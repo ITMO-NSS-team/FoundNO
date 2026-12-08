@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import torch
 from torch import nn
 
-from muno.agents.spatial_experiment import (
+from muno.agents.spatial_agents.spatial_experiment import (
     _forecast_error,
     _snapshot,
     _synchronize,

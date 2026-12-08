@@ -7,9 +7,9 @@ from pathlib import Path
 import torch
 import yaml
 
-from muno.agents.spatial_data import SpatialDataAgent
-from muno.agents.spatial_experiment import evaluate_system
-from muno.agents.spatial_system import SpatialAgentSystem
+from muno.agents.spatial_agents.spatial_data import SpatialDataAgent
+from muno.agents.spatial_agents.spatial_experiment import evaluate_system
+from muno.agents.spatial_agents.spatial_system import SpatialAgentSystem
 
 
 MODE_ALIASES = {

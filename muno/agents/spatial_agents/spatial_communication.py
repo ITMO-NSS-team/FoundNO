@@ -4,7 +4,7 @@ from typing import Sequence
 import torch
 from torch import nn
 
-from muno.agents.spatial_partition import (
+from muno.agents.spatial_agents.spatial_partition import (
     SpatialConnection,
     SpatialLayout,
     build_overlap_connections,

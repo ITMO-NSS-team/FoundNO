@@ -1,0 +1,305 @@
+# Общая конфигурация временной мультифизической системы.
+# Источники, пространственный axis_selection, состав физических полей,
+# нормализаторы и исходные разбиения траекторий берутся из run_dir.
+#
+# Это небольшой проверочный эксперимент.
+# Для исследования увеличьте выборки и число эпох.
+
+# train — обучение, затем оценка.
+# evaluate — только оценка сохранённой временной системы.
+action: train
+
+# auto — CUDA при доступности, иначе CPU.
+# Также допустимы cpu, cuda, cuda:0 и другое доступное устройство PyTorch.
+# Параметр командной строки --device имеет приоритет.
+device: auto
+
+# Для каждого запуска создаётся отдельная подпапка.
+output_dir: D:/FoundNO_test_runs/temporal_agents
+
+# Необязательно: checkpoint.pt ранее обученной ВРЕМЕННОЙ системы.
+# null — начать с исходных весов MUNO из setup.run_dir.
+# --checkpoint имеет приоритет.
+# Загружаются веса; оптимизатор создаётся заново.
+init_checkpoint: null
+
+setup:
+  # Исходный эксперимент MUNO:
+  # run_metadata.json, checkpoints/, normalizers/.
+  # Все перечисленные ниже задачи должны присутствовать в этом запуске.
+  run_dir: D:/FoundNO_test_runs/pretrain_mode_test_1_epochs_20261007_161719
+
+  # true — обучаются общее ядро и преобразования каждой задачи.
+  # false — они заморожены.
+  # Обучение корректоров отдельно управляется training.apply_correction.
+  train_operator: true
+
+  # Инициализация корректоров и выбор ограниченного набора траекторий.
+  seed: 42
+
+  # Переопределение путей к данным при переносе на другой компьютер.
+  # Ключи — исходные пути либо repo_id/filename из конфигурации источника.
+  # Если данные доступны по сохранённым путям/в кэше, оставьте {}.
+  file_paths: {}
+
+  # Стабилизатор сохранённых нормализаторов.
+  normalization_eps: 1.0e-7
+
+  # h5netcdf, netcdf4 или scipy; требуется установленный движок.
+  # Для наших NetCDF используем h5netcdf.
+  netcdf_engine: h5netcdf
+
+  tasks:
+    # Имена точно соответствуют именам задач исходного запуска MUNO.
+    pdebench_2d_reacdiff:
+      data:
+        # ЗАМЕНЯЕТ временной axis_selection исходного источника.
+        # Пространственный выбор остаётся исходным.
+        #
+        # slice: [start, stop, step], правая граница не включается.
+        # Здесь выбираются исходные кадры 0, 4, ..., 32.
+        #
+        # Также поддерживаются:
+        # time_selection: all
+        # time_selection: {indices: [0, 4, 8, 12, 16]}
+        # time_selection: {linspace: [0, 32, 9]}
+        #
+        # После выбора физический шаг времени должен быть равномерным.
+        # linspace округляет индексы и не всегда обеспечивает это.
+        time_selection:
+          slice: [0, 33, 4]
+
+        # Максимальное число ТРАЕКТОРИЙ в каждом исходном разбиении.
+        # null — использовать все доступные траектории этого разбиения.
+        # Ограничение больше размера разбиения не создаёт новых данных.
+        trajectory_limits:
+          train: 2
+          val: 1
+          test: 1
+
+        chains:
+          # num_steps — число переходов; состояний будет num_steps + 1.
+          # start_indices — позиции начала цепочки ПОСЛЕ time_selection.
+          # Несколько начал создают несколько примеров из одной траектории.
+          # Каждая указанная цепочка должна полностью помещаться в данных.
+          train: {num_steps: 8, start_indices: [0]}
+          val: {num_steps: 8, start_indices: [0]}
+          test: {num_steps: 8, start_indices: [0]}
+
+      system:
+        # Число временных переходов за один вызов оператора.
+        block_steps: 4
+
+        # Число дополнительных перекрывающихся будущих состояний.
+        # Допустимо: 0 <= overlap_steps < block_steps.
+        # Состояние начала следующего блока передаётся и при значении 0.
+        # Шаг между началами агентов = block_steps - overlap_steps.
+        overlap_steps: 1
+
+        # Скрытые каналы свёрточного корректора, НЕ ядра MUNO.
+        hidden_channels: 8
+
+        # Множитель добавляемой коррекции в нормализованном пространстве.
+        # Для полного отключения расчёта корректора используйте
+        # training.apply_correction: false.
+        correction_scale: 1.0
+
+        # absolute — физическое время исходной траектории.
+        # relative — время от начала текущего блока.
+        # Влияет на входной канал t, если он предусмотрен адаптером.
+        # Смена этого режима меняет постановку входа модели.
+        time_reference: absolute
+
+        # Фиксированные границы нормирования координат при необходимости:
+        # например {t: [0.0, 1.0], x: [0.0, 1.0], y: [0.0, 1.0]}.
+        # Для текущих адаптеров дополнительные границы не требуются.
+        coordinate_bounds: {}
+
+    poseidon_ns:
+      data:
+        # Кадры 0, 2, ..., 20: физический шаг после выбора равен 0.1.
+        time_selection:
+          slice: [0, 21, 2]
+
+        # В этих NetCDF нет переменной физических координат времени.
+        # Значения задаются для ВСЕХ исходных кадров, до time_selection.
+        # Можно передать список чисел или генератор start/step/count.
+        #
+        # Если координаты присутствуют в файле, вместо time_values
+        # можно задать coordinate_path: имя_переменной.
+        time_options:
+          time_values:
+            start: 0.0
+            step: 0.05
+            count: 21
+
+        # Координаты исходной периодической сетки: i / 128.
+        # Пространственный axis_selection применяется к ним автоматически.
+        #
+        # Альтернатива для источника с координатами:
+        # spatial_options:
+        #   coordinate_paths: {x: имя_координаты_x, y: имя_координаты_y}
+        spatial_options:
+          coordinate_values:
+            x: {start: 0.0, step: 0.0078125, count: 128}
+            y: {start: 0.0, step: 0.0078125, count: 128}
+
+        trajectory_limits:
+          train: 2
+          val: 1
+          test: 1
+
+        chains:
+          train: {num_steps: 8, start_indices: [0]}
+          val: {num_steps: 8, start_indices: [0]}
+          test: {num_steps: 8, start_indices: [0]}
+
+      system:
+        block_steps: 4
+        overlap_steps: 1
+        hidden_channels: 8
+        correction_scale: 1.0
+        time_reference: absolute
+        coordinate_bounds: {}
+
+    thewell_turbulent_radiative_layer_2d:
+      data:
+        # Время и пространственные координаты читаются из HDF5.
+        time_selection:
+          slice: [0, 33, 4]
+
+        trajectory_limits:
+          train: 2
+          val: 1
+          test: 1
+
+        chains:
+          train: {num_steps: 8, start_indices: [0]}
+          val: {num_steps: 8, start_indices: [0]}
+          test: {num_steps: 8, start_indices: [0]}
+
+      system:
+        block_steps: 4
+        overlap_steps: 1
+        hidden_channels: 8
+        correction_scale: 1.0
+        time_reference: absolute
+        coordinate_bounds: {}
+
+training:
+  # 0 — без обновления весов; выполняется проверка и последующая оценка.
+  # --epochs имеет приоритет; --smoke устанавливает одну эпоху.
+  epochs: 2
+
+  # Число примеров КАЖДОЙ задачи за один общий шаг оптимизатора.
+  # Градиенты задач накапливаются, затем выполняется один optimizer.step().
+  batch_size: 1
+
+  # without_replacement — повторные перемешанные проходы.
+  # with_replacement — первый полный перемешанный проход,
+  # затем случайное дополнение с возвращением.
+  # Короткие обучающие наборы дополняются до длины крупнейшего.
+  sampling: without_replacement
+
+  # null — равные веса задач.
+  # Иначе нужен словарь со всеми именами задач и положительными весами.
+  # Веса нормируются до суммы 1.
+  task_weights: null
+
+  # rollout — обучение целой цепочки на собственных прогнозах.
+  # blocks — обучение отдельных блоков от истинного начального состояния.
+  # Для blocks: train.num_steps == block_steps и overlap_weight == 0.
+  # Валидация в обоих случаях выполняется свободным прогнозом цепочки.
+  phase: rollout
+
+  # state_only — передача только состояния начала следующего блока.
+  # overlap_messages — дополнительно передаются прогнозы в перекрытии.
+  mode: overlap_messages
+
+  # Число последовательных уточнений корректором внутри каждого блока.
+  # Входящее сообщение в этих уточнениях остаётся тем же.
+  # При apply_correction: true требуется rounds >= 1.
+  rounds: 1
+
+  # true — использовать и обучать корректор.
+  # false — прогноз строит только оператор.
+  # Для обучения должен оставаться хотя бы один обучаемый компонент.
+  apply_correction: true
+
+  # null — градиент проходит через всю цепочку агентов.
+  # Положительное целое K — обрывать его через каждые K агентов.
+  # Это меняет обучение и не гарантирует постоянный расход памяти.
+  detach_every: null
+
+  # Вес согласованности прогнозов соседей на перекрывающихся временах.
+  # Допустим >= 0; при > 0 нужны overlap_steps > 0 и phase: rollout.
+  # Validation loss для выбора лучших весов остаётся ошибкой прогноза.
+  overlap_weight: 0.0
+
+  learning_rate: 0.001
+  weight_decay: 0.0
+
+  # Максимальная норма градиента; null отключает ограничение.
+  gradient_clip: 1.0
+
+  # Управляет обучающей выборкой и генераторами в обучении.
+  seed: 42
+
+evaluation:
+  # val или test. Каждый пример выбранного набора используется один раз.
+  split: test
+  batch_size: 1
+
+  # Веса задач для общего нормализованного MSE.
+  # Если меняете training.task_weights для сравнения,
+  # осознанно задайте и веса оценки.
+  task_weights: null
+
+  metrics_options_by_task:
+    pdebench_2d_reacdiff:
+      # null — автоматически channel_0, channel_1, ...
+      # Можно указать список названий в порядке физических каналов.
+      channel_names: null
+
+      # Нижняя граница RMS цели в знаменателе относительной ошибки.
+      # Число либо список положительных чисел по физическим каналам.
+      relative_floor: 1.0e-8
+
+      # Порог относительной ошибки для времени первого превышения.
+      # Это диагностический порог, не вероятность достоверности.
+      threshold: 0.5
+
+      # max — худший канал; mean — среднее по каналам.
+      threshold_reduction: max
+
+    poseidon_ns:
+      channel_names: null
+      relative_floor: 1.0e-8
+      threshold: 0.5
+      threshold_reduction: max
+
+    thewell_turbulent_radiative_layer_2d:
+      channel_names: null
+      relative_floor: 1.0e-8
+      threshold: 0.5
+      threshold_reduction: max
+
+  # Это три оценки ОДНИХ весов с отключением отдельных компонентов.
+  # Они не заменяют отдельное обучение сравниваемых вариантов.
+  variants:
+    with_messages:
+      mode: overlap_messages
+      rounds: 1
+      apply_correction: true
+
+    # Здесь "without" означает отсутствие дополнительных сообщений
+    # перекрытия. Начальное состояние следующему агенту передаётся.
+    without_messages:
+      mode: state_only
+      rounds: 1
+      apply_correction: true
+
+    operator_only:
+      mode: state_only
+      rounds: 1
+      apply_correction: false

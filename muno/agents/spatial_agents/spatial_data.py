@@ -12,7 +12,7 @@ from huggingface_hub import try_to_load_from_cache
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from muno.agents.spatial_system import TaskOperator
+from muno.agents.spatial_agents.spatial_system import TaskOperator
 from muno.data.benchmarks.pipeline import (
     build_adapter,
     build_indexed_datasets,

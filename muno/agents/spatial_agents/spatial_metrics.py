@@ -2,7 +2,7 @@ import math
 
 import torch
 
-from muno.agents.spatial_partition import build_overlap_connections
+from muno.agents.spatial_agents.spatial_partition import build_overlap_connections
 
 
 def select_forecast(tensor, time_start=0):

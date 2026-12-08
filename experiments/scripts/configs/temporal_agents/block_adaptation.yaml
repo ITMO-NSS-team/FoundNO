@@ -1,0 +1,26 @@
+# Адаптация оператора к короткому временному блоку.
+# Каждое обучающее окно начинается с истинного состояния.
+# Валидация и тест остаются свободным прогнозом длинной цепочки.
+extends: multibenchmark.yaml
+
+setup:
+  train_operator: true
+  tasks:
+    pdebench_2d_reacdiff:
+      data:
+        chains:
+          train: {num_steps: 4, start_indices: [0, 4]}
+    poseidon_ns:
+      data:
+        chains:
+          train: {num_steps: 4, start_indices: [0, 4]}
+    thewell_turbulent_radiative_layer_2d:
+      data:
+        chains:
+          train: {num_steps: 4, start_indices: [0, 4]}
+
+training:
+  phase: blocks
+  mode: state_only
+  apply_correction: false
+  overlap_weight: 0.0

@@ -1,0 +1,6 @@
+# Обучаются только корректоры; оператор заморожен.
+# Для содержательного сравнения передайте адаптированный checkpoint.pt.
+extends: multibenchmark.yaml
+
+setup:
+  train_operator: false

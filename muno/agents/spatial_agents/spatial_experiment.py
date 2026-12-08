@@ -7,8 +7,8 @@ import warnings
 import numpy as np
 import torch
 
-from muno.agents.spatial_metrics import SpatialMetrics, select_forecast
-from muno.agents.spatial_system import SpatialAgentSystem
+from muno.agents.spatial_agents.spatial_metrics import SpatialMetrics, select_forecast
+from muno.agents.spatial_agents.spatial_system import SpatialAgentSystem
 
 
 def seed_experiment(seed):
@@ -579,7 +579,7 @@ def run_comparison(
 
     if initialization is not None:
         from pathlib import Path
-        from muno.agents.spatial_inference import load_spatial_run
+        from muno.agents.spatial_agents.spatial_inference import load_spatial_run
 
         if not isinstance(initialization, dict):
             raise TypeError("initialization must be a mapping")

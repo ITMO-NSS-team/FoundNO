@@ -1,0 +1,29 @@
+# Оценка тех же весов на более длинных цепочках.
+# Физический шаг времени, архитектура и пространственная сетка сохраняются.
+# Этот конфиг рассчитан на чекпоинт со всеми тремя задачами.
+extends: evaluate_saved.yaml
+
+data_overrides:
+  pdebench_2d_reacdiff:
+    # Расширяем доступный диапазон, сохраняя шаг выбора 4.
+    time_selection:
+      slice: [0, 101, 4]
+    trajectory_limits: {val: 2, test: 2}
+    chains:
+      val: {num_steps: 24, start_indices: [0]}
+      test: {num_steps: 24, start_indices: [0]}
+
+  poseidon_ns:
+    # При выбранных кадрах 0,2,...,20 доступны 10 переходов.
+    trajectory_limits: {val: 2, test: 2}
+    chains:
+      val: {num_steps: 10, start_indices: [0]}
+      test: {num_steps: 10, start_indices: [0]}
+
+  thewell_turbulent_radiative_layer_2d:
+    time_selection:
+      slice: [0, 101, 4]
+    trajectory_limits: {val: 2, test: 2}
+    chains:
+      val: {num_steps: 24, start_indices: [0]}
+      test: {num_steps: 24, start_indices: [0]}

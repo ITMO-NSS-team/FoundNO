@@ -4,7 +4,7 @@ from pathlib import Path
 
 from torch.utils.data import BatchSampler, default_collate
 
-from muno.agents.spatial_data import SpatialDataAgent
+from muno.agents.spatial_agents.spatial_data import SpatialDataAgent
 from muno.data.benchmarks.sampler import MultiPhysicsSampler
 
 

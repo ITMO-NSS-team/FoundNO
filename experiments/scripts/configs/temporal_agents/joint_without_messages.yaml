@@ -1,0 +1,5 @@
+# Совместное обучение без дополнительных сообщений перекрытия.
+extends: multibenchmark.yaml
+
+training:
+  mode: state_only
