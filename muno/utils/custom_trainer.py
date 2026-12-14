@@ -5,16 +5,18 @@ import json
 import csv
 import time
 from functools import reduce
+from contextlib import nullcontext
 
 from pathlib import Path, PosixPath
 
 import math
 
 from functools import singledispatchmethod
-from typing import Tuple, List, Union, Dict
+from typing import Tuple, List, Union, Dict, Literal
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 import dill
 
@@ -22,12 +24,72 @@ from neuralop.data.transforms.data_processors import DataProcessor
 
 from muno.utils.data_utils import Dataset, Heatmap
 from torch.utils.data import DataLoader
-from muno.models.muno import Muno
+from muno.models.muno import Muno, getWeightsToSparsify
 from muno.data.benchmarks.datasets import MultiPhysicsDataset
 
 from muno.utils.logger import Logger
 from muno.utils.optimizer_utils import set_optimizer, set_scheduler
 from muno.utils.training_utils import LpLoss
+
+@torch.no_grad()
+def sparsifyMapping(weight: torch.Tensor,
+                    thr: float = 0.5,
+                    dim: Literal['input', 'output'] = 'output') -> torch.Tensor:
+    '''
+    Sparsifies the mapping of a convolutional layer or linear operator.
+
+    Parameters
+    ----------
+    weight : torch.Tensor
+        The weight of the convolutional layer.
+    thr : float, optional
+        The threshold for sparsification, by default 0.5
+    dim : Literal['input', 'output'], optional
+        The dimension to sparsify, by default 'output' (i.e. 0-th dimension of linear operator)
+    '''
+    dims = list(range(0, weight.ndim))
+    weight_shape = [1] * weight.ndim
+    if dim == 'input':
+        dims.pop(1)
+        weight_shape[1] = -1
+    elif dim == 'output':
+        dims.pop(0)
+        weight_shape[0] = -1
+    else:
+        raise ValueError('dim must be either "input" or "output"')
+
+    norm = weight.abs().sum(dim = dims)
+    scale = torch.clamp(1 - thr / norm.clamp_min(1e-12), min = 0)
+    weight.mul_(scale.view(*weight_shape))
+
+
+def sparsifyMuno(model: Union[Muno, torch.nn.parallel.DistributedDataParallel],
+                 thr: float, sparsify: bool = True):
+    '''
+    Sparsify the model's weights.
+
+    Parameters
+    ----------
+    model : Muno
+        The model to sparsify.
+    thr : float
+        The sparsity threshold.
+    sparsify : bool
+        Whether to sparsify the model. If False, the function will do nothing and return None.
+    '''
+    if not sparsify:
+        return None
+
+    if isinstance(model, Muno):    
+        weights = getWeightsToSparsify(model)
+    elif isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        weights = getWeightsToSparsify(model.module)
+    else:
+        raise TypeError(f'Model must be a Muno instance or a DistributedDataParallel instance, instead got {type(model)}.')
+  
+    for idx, _ in enumerate(weights):
+        sparsifyMapping(weights[idx][0], thr, 'output')
+        sparsifyMapping(weights[idx][1], thr, 'input')
 
 
 class Trainer(object):
@@ -38,7 +100,12 @@ class Trainer(object):
 
     _SAVE_LOAD_PARAMS = {}
 
-    def __init__(self, backup_loc: str = None, device = None):# , devices: List[int] = [0,]):
+    def __init__(self, backup_loc: str = None, device = None,
+                 enforce_channel_sparsity: bool = True,
+                 sparsity_threshold: float = 1e-3):# , devices: List[int] = [0,]):
+        self._enforce_channel_sparsity = enforce_channel_sparsity
+        self._sparsity_threshold = sparsity_threshold
+
         try:
             self.local_rank = int(os.environ["LOCAL_RANK"])
         except KeyError:
@@ -244,7 +311,8 @@ class Trainer(object):
             model = self.model
 
         if self._muno_model:
-            assert isinstance(model_path, tuple) and (len(model_path) == 3 or len(model_path) == 3), \
+            assert (isinstance(model_path, str) or
+                    (isinstance(model_path, tuple) and (len(model_path) == 3 or len(model_path) == 3))), \
                 'Saving lifting-main part-projection model requires tuple of str arg with len 3'
             assert isinstance(model, Muno), \
                 f'Somehow, using non-Muno model in the Muno case, instead got {type(model)}.'
@@ -309,100 +377,152 @@ class Trainer(object):
         return self.model
 
     def trainSingleEpoch(self, epoch, train_loader: List[DataLoader], val_loader: List[DataLoader],
-                         training_loss, data_processor: None, # List[DataProcessor] = [None, ],  # training: bool = True,
+                         training_loss, data_processor=None,
                          GA_size: int = 4):
-        """trainSingleEpoch trains self.model on train_loader
-        for one epoch and returns training metrics
-
-        Parameters
-        ----------
-        epoch : int
-            epoch number
-        train_loader : subclass of torch.utils.data.DataLoader
-            data loader of train examples
-
-        Returns
-        -------
-        all_errors
-            dict of all eval metrics for the last epoch
-        """
+        """Train self.model for one epoch and return synchronized (train_loss, val_loss)."""
         epoch_start_time = time.perf_counter()
 
         self.onEpochStart(epoch)
 
-        self.model.train()
+        is_ddp = isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
+        is_dist = dist.is_available() and dist.is_initialized()
 
+        # Ensure DistributedSampler reshuffles every epoch.
+        if hasattr(train_loader, "sampler") and hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
+
+        self.model.train()
         if data_processor is not None:
             data_processor.train()
 
-        train_loss = 0.0
-        n_fine_samples = self.n_samples
-        accumulation_steps = int(self.gradient_accumulation_steps)
-        accumulated_loss = torch.tensor([0.0, ], dtype=torch.float32, requires_grad=True, device=self.device)
+        n_batches = len(train_loader)
+        accumulation_steps = max(int(self.gradient_accumulation_steps), 1)
+
+        train_loss_sum = 0.0
+        train_fine_samples = 0
+        window_bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+
+        self.optimizer.zero_grad(set_to_none=True)
 
         for idx, sample in enumerate(train_loader):
-            loss = self.trainOneBatch(
-                epoch, idx,
-                sample,
-                training_loss,
-                data_processor,
-                training=True,
-            )
+            is_step = ((idx + 1) % accumulation_steps == 0) or ((idx + 1) == n_batches)
+            window_start = (idx // accumulation_steps) * accumulation_steps
+            window_size = min(accumulation_steps, n_batches - window_start)
 
-            if torch.isnan(loss).item():
-                print("loss is NaN")
-                n_fine_samples -= 1
-                continue
+            # Delay DDP gradient all-reduce until the final micro-batch of each accumulation window.
+            sync_ctx = self.model.no_sync() if (is_ddp and not is_step) else nullcontext()
 
-            accumulated_loss = accumulated_loss + loss #.item()
-            with torch.no_grad():
-                train_loss += loss.item()
+            with sync_ctx:
+                loss = self.trainOneBatch(
+                    epoch, idx,
+                    sample,
+                    training_loss,
+                    data_processor,
+                    training=True,
+                )
 
-            if (idx + 1) % accumulation_steps == 0:
-                accumulated_loss.backward()
-                self.optimizer.step()
-                accumulated_loss = torch.tensor([0.0, ], dtype=torch.float32, requires_grad=True, device=self.device)
+                loss_is_finite = bool(torch.isfinite(loss.detach()).item())
+                if loss_is_finite:
+                    train_loss_sum += loss.detach().item()
+                    train_fine_samples += 1
+                else:
+                    window_bad.fill_(1)
+                    warnings.warn(
+                        f"Non-finite train loss at epoch {epoch}, batch {idx} "
+                        f"on rank {self.global_rank}: {loss.detach().item()}"
+                    )
+
+                # On a synced DDP step (is_step=True), forward() armed DDP's reducer,
+                # so backward() must still run to keep DDP's state machine intact;
+                # any corrupted grads are discarded below before optimizer.step().
+                if loss_is_finite or (is_ddp and is_step):
+                    scaled_loss = loss / window_size
+                    scaled_loss.backward()
+
+            if is_step:
+                # Also catch non-finite gradients produced by a finite loss (e.g. sqrt(0) in rmse).
+                if window_bad.item() == 0:
+                    for p in self.model.parameters():
+                        if p.grad is not None and not torch.isfinite(p.grad).all():
+                            window_bad.fill_(1)
+                            break
+
+                if is_dist:
+                    dist.all_reduce(window_bad, op=dist.ReduceOp.MAX)
+
+                if window_bad.item() == 0:
+                    self.optimizer.step()
+                    sparsifyMuno(
+                        self.model,
+                        self._sparsity_threshold,
+                        self._enforce_channel_sparsity,
+                    )
+                elif self.global_rank == 0:
+                    warnings.warn(
+                        f"Skipped optimizer step at epoch {epoch}, batch {idx} "
+                        f"due to non-finite loss or gradients on at least one rank."
+                    )
+
                 self.optimizer.zero_grad(set_to_none=True)
+                window_bad.zero_()
 
-        if not torch.isclose(accumulated_loss, torch.tensor([0.0, ], dtype=torch.float32, device=self.device)):
-            accumulated_loss.backward()
-            self.optimizer.step()
-            self.optimizer.zero_grad(set_to_none=True)                
-
-        del loss, accumulated_loss
-        torch.cuda.empty_cache()
-
-        train_loss /= n_fine_samples
-
-        if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-            self.scheduler.step(train_loss)
-        else:
-            self.scheduler.step()
+        train_stats = torch.tensor(
+            [train_loss_sum, float(train_fine_samples)],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        if is_dist:
+            dist.all_reduce(train_stats, op=dist.ReduceOp.SUM)
+        train_loss = (train_stats[0] / train_stats[1].clamp_min(1.0)).item()
 
         lr = None
         for pg in self.optimizer.param_groups:
             lr = pg["lr"]
 
         self.model.eval()
+        if data_processor is not None:
+            data_processor.eval()
 
+        val_loss_sum = 0.0
+        val_fine_samples = 0
         with torch.no_grad():
-            val_loss = 0.
-
-            n_fine_samples = self.n_samples_val
-
             for idx, sample in enumerate(val_loader):
-                loss = self.trainOneBatch(epoch, idx, sample, training_loss,
-                                          data_processor, training=False)
-                if torch.isnan(loss).item():
-                    n_fine_samples -= 1
+                loss = self.trainOneBatch(
+                    epoch, idx, sample, training_loss,
+                    data_processor, training=False,
+                )
+                if not torch.isfinite(loss.detach()).item():
+                    warnings.warn(
+                        f"Non-finite val loss at epoch {epoch}, batch {idx} "
+                        f"on rank {self.global_rank}: {loss.detach().item()}"
+                    )
                     continue
 
-                val_loss += loss.item()
+                val_loss_sum += loss.detach().item()
+                val_fine_samples += 1
 
-            val_loss /= n_fine_samples
+        val_stats = torch.tensor(
+            [val_loss_sum, float(val_fine_samples)],
+            dtype=torch.float64,
+            device=self.device,
+        )
+        if is_dist:
+            dist.all_reduce(val_stats, op=dist.ReduceOp.SUM)
+        val_loss = (val_stats[0] / val_stats[1].clamp_min(1.0)).item()
 
-        self.logTraining(val_loss=val_loss, train_loss=train_loss, lr=lr,
-                         local_rank=self.local_rank, global_rank=self.global_rank)
+        if self.scheduler is not None:
+            if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+                self.scheduler.step(val_loss)
+            else:
+                self.scheduler.step()
+
+        self.logTraining(
+            val_loss=val_loss,
+            train_loss=train_loss,
+            lr=lr,
+            local_rank=self.local_rank,
+            global_rank=self.global_rank,
+        )
 
         checkpoint_saved = self.onEpochEnd(val_loss=val_loss)
         epoch_seconds = time.perf_counter() - epoch_start_time
@@ -441,19 +561,19 @@ class Trainer(object):
 
     @save_paths.setter
     def save_paths(self, paths):
-        if self._muno_model:
-            assert isinstance(paths, (tuple, list)), \
-                "Save paths have to be tuple/list in case of a multiple adapter model."
+        # if self._muno_model:
+        #     assert isinstance(paths, (tuple, list)), \
+        #         "Save paths have to be tuple/list in case of a multiple adapter model."
             
-            assert isinstance(paths[1], str), \
-                "Save path for a core has to be a string in case of a multiple adapter model."
+        #     assert isinstance(paths[1], str), \
+        #         "Save path for a core has to be a string in case of a multiple adapter model."
 
-            assert all(isinstance(paths[idx], (tuple, list)) for idx in [0, 2]), \
-                "Save paths for adapters have to be passed as list/tuple of strings."
+        #     assert all(isinstance(paths[idx], (tuple, list)) for idx in [0, 2]), \
+        #         "Save paths for adapters have to be passed as list/tuple of strings."
 
-        else:
-            assert isinstance(paths, str), \
-                "Save paths have to be strings in case of a single model."
+        # else:
+        #     assert isinstance(paths, str), \
+        #         "Save paths have to be strings in case of a single model."
         self._save_paths = paths
 
 

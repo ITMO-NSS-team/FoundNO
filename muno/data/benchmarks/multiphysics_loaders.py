@@ -244,3 +244,12 @@ def _(loaders: DataLoader, skips: Dict[int, SkipLike] = None) -> List[Tuple[int,
         'loader has to return a dict with keys - multiphysics problems idx, values - dicts {"x": torch.Tensor, "y": ...}.'
 
     return [(filterChannelsBySkips(subbatch["x"], skips), subbatch["y"].shape[1]) for subbatch in batch.values()]
+
+def getLoaderResoultion(loaders: DataLoader, skips: Dict[int, SkipLike] = None) -> List[List[int]]:
+    assert isinstance(loaders, DataLoader), 'loaders has to be a DataLoader object.'
+    
+    batch = next(iter(loaders))
+    assert isinstance(batch, dict), \
+        'loader has to return a dict with keys - multiphysics problems idx, values - dicts {"x": torch.Tensor, "y": ...}.'
+
+    return [[subbatch["y"].shape[i+3] for i in range(subbatch["y"].ndim-3)] for subbatch in batch.values()]

@@ -38,7 +38,7 @@ from transformers import PretrainedConfig
 
 from transformers.models.swinv2.modeling_swinv2 import (
     Swinv2EncoderOutput,
-    Swinv2Attention,
+    # Swinv2Attention,
     Swinv2DropPath,
     Swinv2Intermediate,
     Swinv2Output,
@@ -50,10 +50,271 @@ from transformers.utils import ModelOutput
 from dataclasses import dataclass
 import torch
 from torch import nn
-from typing import Optional, Union, Tuple, List
+from typing import Optional, Union, Tuple, List, Set
 import math
 import collections
 
+
+def meshgrid(
+    *tensors: Union[torch.Tensor, List[torch.Tensor]], indexing: Optional[str] = None
+) -> Tuple[torch.Tensor, ...]:
+    """
+    Wrapper around torch.meshgrid to avoid warning messages about the introduced `indexing` argument.
+
+    Reference: https://pytorch.org/docs/1.13/generated/torch.meshgrid.html
+    """
+    # if is_torch_greater_or_equal_than_1_10:
+    return torch.meshgrid(*tensors, indexing=indexing)
+    # else:
+    #     if indexing != "ij":
+    #         raise ValueError('torch.meshgrid only supports `indexing="ij"` for torch<1.10.')
+    #     return torch.meshgrid(*tensors)
+
+class Swinv2SelfOutput(nn.Module):
+    def __init__(self, config, dim):
+        super().__init__()
+        self.dense = nn.Linear(dim, dim)
+        self.dropout = nn.Dropout(config.attention_probs_dropout_prob)
+
+    def forward(self, hidden_states: torch.Tensor, input_tensor: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.dense(hidden_states)
+        hidden_states = self.dropout(hidden_states)
+
+        return hidden_states
+
+class Swinv2SelfAttention(nn.Module):
+    def __init__(self, config, dim, num_heads, window_size, pretrained_window_size=[0, 0]):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(
+                f"The hidden size ({dim}) is not a multiple of the number of attention heads ({num_heads})"
+            )
+
+        self.num_attention_heads = num_heads
+        self.attention_head_size = int(dim / num_heads)
+        self.all_head_size = self.num_attention_heads * self.attention_head_size
+        # print(f'for {id(self)}: self.all_head_size {self.all_head_size} from {self.num_attention_heads} and {self.attention_head_size}')
+        self.window_size = (
+            window_size if isinstance(window_size, collections.abc.Iterable) else (window_size, window_size)
+        )
+        self.pretrained_window_size = pretrained_window_size
+        self.logit_scale = nn.Parameter(torch.log(10 * torch.ones((num_heads, 1, 1))))
+        # mlp to generate continuous relative position bias
+        self.continuous_position_bias_mlp = nn.Sequential(
+            nn.Linear(2, 512, bias=True), nn.ReLU(inplace=True), nn.Linear(512, num_heads, bias=False)
+        )
+
+        # get relative_coords_table
+        relative_coords_h = torch.arange(-(self.window_size[0] - 1), self.window_size[0], dtype=torch.float32)
+        relative_coords_w = torch.arange(-(self.window_size[1] - 1), self.window_size[1], dtype=torch.float32)
+        relative_coords_table = (
+            torch.stack(meshgrid([relative_coords_h, relative_coords_w], indexing="ij"))
+            .permute(1, 2, 0)
+            .contiguous()
+            .unsqueeze(0)
+        )  # [1, 2*window_height - 1, 2*window_width - 1, 2]
+        if pretrained_window_size[0] > 0:
+            relative_coords_table[:, :, :, 0] /= pretrained_window_size[0] - 1
+            relative_coords_table[:, :, :, 1] /= pretrained_window_size[1] - 1
+        else:
+            relative_coords_table[:, :, :, 0] /= self.window_size[0] - 1
+            relative_coords_table[:, :, :, 1] /= self.window_size[1] - 1
+        relative_coords_table *= 8  # normalize to -8, 8
+        relative_coords_table = (
+            torch.sign(relative_coords_table) * torch.log2(torch.abs(relative_coords_table) + 1.0) / math.log2(8)
+        )
+        self.register_buffer("relative_coords_table", relative_coords_table, persistent=False)
+
+        # get pair-wise relative position index for each token inside the window
+        coords_h = torch.arange(self.window_size[0])
+        coords_w = torch.arange(self.window_size[1])
+        coords = torch.stack(meshgrid([coords_h, coords_w], indexing="ij"))
+        coords_flatten = torch.flatten(coords, 1)
+        relative_coords = coords_flatten[:, :, None] - coords_flatten[:, None, :]
+        relative_coords = relative_coords.permute(1, 2, 0).contiguous()
+        relative_coords[:, :, 0] += self.window_size[0] - 1
+        relative_coords[:, :, 1] += self.window_size[1] - 1
+        relative_coords[:, :, 0] *= 2 * self.window_size[1] - 1
+        relative_position_index = relative_coords.sum(-1)
+        self.register_buffer("relative_position_index", relative_position_index, persistent=False)
+
+        self.query = nn.Linear(self.all_head_size, self.all_head_size, bias=config.qkv_bias)
+        self.key = nn.Linear(self.all_head_size, self.all_head_size, bias=False)
+        self.value = nn.Linear(self.all_head_size, self.all_head_size, bias=config.qkv_bias)
+        self.dropout = nn.Dropout(config.attention_probs_dropout_prob)
+
+    def transpose_for_scores(self, x):
+        new_x_shape = x.size()[:-1] + (self.num_attention_heads, self.attention_head_size)
+        x = x.view(new_x_shape)
+        return x.permute(0, 2, 1, 3)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.FloatTensor] = None,
+        head_mask: Optional[torch.FloatTensor] = None,
+        output_attentions: Optional[bool] = False,
+    ) -> Tuple[torch.Tensor]:
+        # print(f'in {id(self)}: hidden_states.shape: {hidden_states.shape}')
+        batch_size, dim, num_channels = hidden_states.shape
+        mixed_query_layer = self.query(hidden_states)
+
+        key_layer = self.transpose_for_scores(self.key(hidden_states))
+        value_layer = self.transpose_for_scores(self.value(hidden_states))
+        query_layer = self.transpose_for_scores(mixed_query_layer)
+
+        # cosine attention
+        attention_scores = nn.functional.normalize(query_layer, dim=-1) @ nn.functional.normalize(
+            key_layer, dim=-1
+        ).transpose(-2, -1)
+        logit_scale = torch.clamp(self.logit_scale, max=math.log(1.0 / 0.01)).exp()
+        attention_scores = attention_scores * logit_scale
+        relative_position_bias_table = self.continuous_position_bias_mlp(self.relative_coords_table).view(
+            -1, self.num_attention_heads
+        )
+        # [window_height*window_width,window_height*window_width,num_attention_heads]
+        relative_position_bias = relative_position_bias_table[self.relative_position_index.view(-1)].view(
+            self.window_size[0] * self.window_size[1], self.window_size[0] * self.window_size[1], -1
+        )
+        # [num_attention_heads,window_height*window_width,window_height*window_width]
+        relative_position_bias = relative_position_bias.permute(2, 0, 1).contiguous()  # nH, Wh*Ww, Wh*Ww
+        relative_position_bias = 16 * torch.sigmoid(relative_position_bias)
+        attention_scores = attention_scores + relative_position_bias.unsqueeze(0)
+
+        if attention_mask is not None:
+            # Apply the attention mask is (precomputed for all layers in Swinv2Model forward() function)
+            mask_shape = attention_mask.shape[0]
+            attention_scores = attention_scores.view(
+                batch_size // mask_shape, mask_shape, self.num_attention_heads, dim, dim
+            ) + attention_mask.unsqueeze(1).unsqueeze(0)
+            # attention_scores = attention_scores + attention_mask.unsqueeze(1).unsqueeze(0)
+            attention_scores = attention_scores.view(-1, self.num_attention_heads, dim, dim)
+
+        # Normalize the attention scores to probabilities.
+        attention_probs = nn.functional.softmax(attention_scores, dim=-1)
+
+        # This is actually dropping out entire tokens to attend to, which might
+        # seem a bit unusual, but is taken from the original Transformer paper.
+        attention_probs = self.dropout(attention_probs)
+
+        # Mask heads if we want to
+        if head_mask is not None:
+            attention_probs = attention_probs * head_mask
+
+        context_layer = torch.matmul(attention_probs, value_layer)
+        context_layer = context_layer.permute(0, 2, 1, 3).contiguous()
+        new_context_layer_shape = context_layer.size()[:-2] + (self.all_head_size,)
+        context_layer = context_layer.view(new_context_layer_shape)
+
+        outputs = (context_layer, attention_probs) if output_attentions else (context_layer,)
+
+        return outputs
+
+def prune_linear_layer(layer: nn.Linear, index: torch.LongTensor, dim: int = 0) -> nn.Linear:
+    """
+    Prune a linear layer to keep only entries in index.
+
+    Used to remove heads.
+
+    Args:
+        layer (`torch.nn.Linear`): The layer to prune.
+        index (`torch.LongTensor`): The indices to keep in the layer.
+        dim (`int`, *optional*, defaults to 0): The dimension on which to keep the indices.
+
+    Returns:
+        `torch.nn.Linear`: The pruned layer as a new layer with `requires_grad=True`.
+    """
+    index = index.to(layer.weight.device)
+    W = layer.weight.index_select(dim, index).clone().detach()
+    if layer.bias is not None:
+        if dim == 1:
+            b = layer.bias.clone().detach()
+        else:
+            b = layer.bias[index].clone().detach()
+    new_size = list(layer.weight.size())
+    new_size[dim] = len(index)
+    new_layer = nn.Linear(new_size[1], new_size[0], bias=layer.bias is not None).to(layer.weight.device)
+    new_layer.weight.requires_grad = False
+    new_layer.weight.copy_(W.contiguous())
+    new_layer.weight.requires_grad = True
+    if layer.bias is not None:
+        new_layer.bias.requires_grad = False
+        new_layer.bias.copy_(b.contiguous())
+        new_layer.bias.requires_grad = True
+    return new_layer
+
+def find_pruneable_heads_and_indices(
+    heads: List[int], n_heads: int, head_size: int, already_pruned_heads: Set[int]
+) -> Tuple[Set[int], torch.LongTensor]:
+    """
+    Finds the heads and their indices taking `already_pruned_heads` into account.
+
+    Args:
+        heads (`List[int]`): List of the indices of heads to prune.
+        n_heads (`int`): The number of heads in the model.
+        head_size (`int`): The size of each head.
+        already_pruned_heads (`Set[int]`): A set of already pruned heads.
+
+    Returns:
+        `Tuple[Set[int], torch.LongTensor]`: A tuple with the indices of heads to prune taking `already_pruned_heads`
+        into account and the indices of rows/columns to keep in the layer weight.
+    """
+    mask = torch.ones(n_heads, head_size)
+    heads = set(heads) - already_pruned_heads  # Convert to set and remove already pruned heads
+    for head in heads:
+        # Compute how many pruned heads are before the head and move the index accordingly
+        head = head - sum(1 if h < head else 0 for h in already_pruned_heads)
+        mask[head] = 0
+    mask = mask.view(-1).contiguous().eq(1)
+    index: torch.LongTensor = torch.arange(len(mask))[mask].long()
+    return heads, index
+
+class Swinv2Attention(nn.Module):
+    def __init__(self, config, dim, num_heads, window_size, pretrained_window_size=0):
+        super().__init__()
+        self.self = Swinv2SelfAttention(
+            config=config,
+            dim=dim,
+            num_heads=num_heads,
+            window_size=window_size,
+            pretrained_window_size=pretrained_window_size
+            if isinstance(pretrained_window_size, collections.abc.Iterable)
+            else (pretrained_window_size, pretrained_window_size),
+        )
+        self.output = Swinv2SelfOutput(config, dim)
+        self.pruned_heads = set()
+
+    def prune_heads(self, heads):
+        if len(heads) == 0:
+            return
+        heads, index = find_pruneable_heads_and_indices(
+            heads, self.self.num_attention_heads, self.self.attention_head_size, self.pruned_heads
+        )
+
+        # Prune linear layers
+        self.self.query = prune_linear_layer(self.self.query, index)
+        self.self.key = prune_linear_layer(self.self.key, index)
+        self.self.value = prune_linear_layer(self.self.value, index)
+        self.output.dense = prune_linear_layer(self.output.dense, index, dim=1)
+
+        # Update hyper params and store pruned heads
+        self.self.num_attention_heads = self.self.num_attention_heads - len(heads)
+        self.self.all_head_size = self.self.attention_head_size * self.self.num_attention_heads
+        self.pruned_heads = self.pruned_heads.union(heads)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.FloatTensor] = None,
+        head_mask: Optional[torch.FloatTensor] = None,
+        output_attentions: Optional[bool] = False,
+    ) -> Tuple[torch.Tensor]:
+        # print(f'hidden_states: {hidden_states.shape}')
+
+        self_outputs = self.self(hidden_states, attention_mask, head_mask, output_attentions)
+        attention_output = self.output(self_outputs[0], hidden_states)
+        outputs = (attention_output,) + self_outputs[1:]  # add attentions if we output them
+        return outputs
 
 @dataclass
 class ScOTOutput(ModelOutput):
@@ -109,7 +370,7 @@ class ScOTConfig(PretrainedConfig):
         self.embed_dim = embed_dim
         self.depths = depths
         self.num_layers = len(depths)
-        print(f'self.depths {self.depths}, self.num_layers {self.num_layers}')
+        # print(f'self.depths {self.depths}, self.num_layers {self.num_layers}')
 
         self.num_heads = num_heads
         self.skip_connections = skip_connections
@@ -301,7 +562,7 @@ class ScOTPatchEmbeddings(nn.Module):
         _, num_channels, height, width = pixel_values.shape
         if num_channels != self.num_channels:
             raise ValueError(
-                "Make sure that the channel dimension of the pixel values match with the one set in the configuration."
+                f"Make sure that the channel dimension of the pixel values match with the one set in the configuration: {num_channels} vs {self.num_channels}."
             )
         # pad the input to be divisible by self.patch_size, if needed
         pixel_values = self.maybe_pad(pixel_values, height, width)
@@ -538,11 +799,12 @@ class ScOTLayer(nn.Module):
         attn_mask = self.get_attn_mask(height_pad, width_pad, dtype=hidden_states.dtype)
         if attn_mask is not None:
             attn_mask = attn_mask.to(hidden_states_windows.device)
-            
+
+        attention_mask_shape = attn_mask.shape if attn_mask is not None else 'None'
+        # print(f'ScOTLayer hidden_states_windows {hidden_states_windows.shape}, attn_mask {attention_mask_shape}')
         attention_outputs = self.attention(
-            hidden_states_windows,
-            attn_mask,
-            head_mask,
+            hidden_states = hidden_states_windows,
+            attention_mask = attn_mask,
             output_attentions=output_attentions,
         )
         attention_output = attention_outputs[0]
@@ -801,7 +1063,7 @@ class ScOTEncodeStage(nn.Module):
                 for i in range(depth)
             ]
         )
-        print(f'Initialized {len(self.blocks)} layers in Encoder')
+        # print(f'Initialized {len(self.blocks)} layers in Encoder')
 
         # patch merging layer
         if downsample is not None:
@@ -926,6 +1188,8 @@ class ScOTDecodeStage(nn.Module):
         output_attentions: Optional[bool] = False,
         always_partition: Optional[bool] = False,
     ) -> Tuple[torch.Tensor]:
+        # print(f'Calling decoder on hidden states of shape {hidden_states.shape}')
+
         height, width = input_dimensions
 
         for i, layer_module in enumerate(self.blocks):
@@ -1243,12 +1507,60 @@ class ScOTDecoder(nn.Module):
             reshaped_hidden_states=all_reshaped_hidden_states,
         )
 
+def get_head_mask(
+    head_mask: Optional[torch.Tensor],
+    num_hidden_layers: int,
+    is_attention_chunked: bool = False,
+    dtype: torch.dtype = torch.float32,
+) -> Union[torch.Tensor, List[None]]:
+    """
+    Prepare the head mask if needed, replicating the behavior of the
+    deprecated PreTrainedModel.get_head_mask method.
+
+    Args:
+        head_mask (`torch.Tensor` of shape `[num_heads]` or
+        `[num_hidden_layers x num_heads]`, *optional*):
+            The mask indicating if we should keep the heads or not
+            (1.0 for keep, 0.0 for discard).
+        num_hidden_layers (`int`):
+            The number of hidden layers in the model.
+        is_attention_chunked (`bool`, *optional*, defaults to `False`):
+            Whether or not the attention scores are computed by chunks.
+        dtype (`torch.dtype`, *optional*, defaults to `torch.float32`):
+            The dtype to cast the resulting mask to. In the original method,
+            this was inferred from the model's dtype (e.g., `self.dtype`).
+
+    Returns:
+        `torch.Tensor` of shape
+        `[num_hidden_layers x batch x num_heads x seq_length x seq_length]`
+        or a list with `[None]` for each layer.
+    """
+    if head_mask is None:
+        return [None] * num_hidden_layers
+
+    # -- _convert_head_mask_to_5d (inlined) --
+    # Original helper from modeling_utils.py
+    if head_mask.dim() == 1:
+        head_mask = head_mask.unsqueeze(0).unsqueeze(0).unsqueeze(-1).unsqueeze(-1)
+        head_mask = head_mask.expand(num_hidden_layers, -1, -1, -1, -1)
+    elif head_mask.dim() == 2:
+        head_mask = head_mask.unsqueeze(1).unsqueeze(-1).unsqueeze(-1)
+        # We can specify head_mask for each layer
+    assert head_mask.dim() == 5, f"head_mask.dim != 5, instead {head_mask.dim()}"
+    head_mask = head_mask.to(dtype=dtype)
+    # -- end _convert_head_mask_to_5d --
+
+    if is_attention_chunked is True:
+        head_mask = head_mask.unsqueeze(-1)
+
+    return head_mask
 
 class ScOT(Swinv2PreTrainedModel):
     """Inspired by https://github.com/huggingface/transformers/blob/v4.35.2/src/transformers/models/swinv2/modeling_swinv2.py#L1129"""
 
     def __init__(self, config, use_mask_token=False):
         super().__init__(config)
+        self.output_all_steps = True
 
         self.config = config
         self.num_layers_encoder = len(config.depths)
@@ -1319,7 +1631,7 @@ class ScOT(Swinv2PreTrainedModel):
         image = torch.fft.ifft2(image_hat, norm="forward").real
         return image
 
-    def forward(
+    def call_step(
         self,
         pixel_values: Optional[torch.FloatTensor] = None,
         time: Optional[torch.FloatTensor] = None,
@@ -1349,7 +1661,7 @@ class ScOT(Swinv2PreTrainedModel):
         if pixel_values is None:
             raise ValueError("pixel_values cannot be None")
 
-        head_mask = self.get_head_mask(
+        head_mask = get_head_mask(
             head_mask, self.num_layers_encoder + self.num_layers_decoder
         )
 
@@ -1386,30 +1698,35 @@ class ScOT(Swinv2PreTrainedModel):
 
         if return_dict:
             skip_states = list(encoder_outputs.hidden_states[1:-1])
+            bottleneck = encoder_outputs.hidden_states[-1]
         else:
             skip_states = list(encoder_outputs[1][1:-1])
+            bottleneck = encoder_outputs[1][-1]
         # print(return_dict, len(encoder_outputs.hidden_states), type(encoder_outputs))
+        #
+        #skip_states = list(encoder_outputs.hidden_states[1:-1])
 
         for i in range(len(skip_states)):
-            # print(f'i: {i}, self.residual_blocks {len(self.residual_blocks)}, len(skip_states) {len(skip_states)}')
             for block in self.residual_blocks[i]:
                 if isinstance(block, nn.Identity):
                     skip_states[i] = block(skip_states[i])
                 else:
                     skip_states[i] = block(skip_states[i], time)
 
-        #! assumes square images
-        input_dim = math.floor(skip_states[-1].shape[1] ** 0.5)
+           # for return_dict=False use encoder_outputs[1][-1]
+        input_dim = math.floor(bottleneck.shape[1] ** 0.5)
+
         decoder_output = self.decoder(
-            skip_states[-1],
+            bottleneck,
             (input_dim, input_dim),
             time=time,
-            skip_states=skip_states[:-1],
+            skip_states=skip_states,
             head_mask=head_mask_decoder,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
         )
+
 
         sequence_output = decoder_output[0]
         prediction = self.patch_recovery(sequence_output)
@@ -1513,3 +1830,161 @@ class ScOT(Swinv2PreTrainedModel):
                 else None
             ),
         )
+
+    def forward(self, inputs, *args, **kwargs):
+        ar_steps = inputs.shape[2]
+        inputs = {"pixel_values" : inputs[:, :, 0, :, :], "time": torch.tensor([1.,], 
+                                                                               dtype=inputs.dtype,
+                                                                               device=inputs.device)} # .moveaxis(1, 2)
+        if ar_steps is not None and self.config.use_conditioning:
+            channel_difference = (
+                self.config.num_channels > self.config.num_out_channels
+            )
+            # TODO: if outputs is not a dataclass this will break
+            if isinstance(ar_steps, int):
+                inputs = {**inputs, **{"time": inputs["time"] / float(ar_steps)}}
+                if self.output_all_steps:
+                    loss_ = []
+                    outputs_ = []
+                    hidden_states_ = []
+                    attentions_ = []
+                    reshaped_hidden_states_ = []
+                else:
+                    loss = 0
+                for i in range(ar_steps):
+                    outputs = self.call_step(**inputs)
+                    if self.output_all_steps:
+                        outputs_.append(outputs.output) # .detach())
+                        if outputs.hidden_states is not None:
+                            hidden_states_.append(outputs.hidden_states)
+                        if outputs.attentions is not None:
+                            attentions_.append(outputs.attentions)
+                        if outputs.reshaped_hidden_states is not None:
+                            reshaped_hidden_states_.append(
+                                outputs.reshaped_hidden_states
+                            )
+                        if outputs.loss is not None:
+                            loss_.append(outputs.loss)
+                    else:
+                        if outputs.loss is not None:
+                            loss += outputs.loss
+                    inputs = {
+                        **inputs,
+                        **{
+                            "pixel_values": (
+                                outputs.output #.output.detach()
+                                if not channel_difference
+                                else torch.cat(
+                                    [
+                                        outputs.output.detach(), # .detach(),
+                                        inputs["pixel_values"][
+                                            :,
+                                            self.config.num_out_channels :,
+                                        ],
+                                    ],
+                                    dim=1,
+                                )
+                            )
+                        },
+                    }
+                if self.output_all_steps:
+                    outputs.output = torch.stack(outputs_, dim=1)
+                    if len(loss_) > 0:
+                        outputs.loss = torch.stack(loss_, dim=0)
+                    if len(hidden_states_) > 0:
+                        outputs.hidden_states = [
+                            torch.stack(hs, dim=1) for hs in zip(*hidden_states_)
+                        ]
+                    if len(attentions_) > 0:
+                        outputs.attentions = [
+                            torch.stack(att, dim=1) for att in zip(*attentions_)
+                        ]
+                    if len(reshaped_hidden_states_) > 0:
+                        outputs.reshaped_hidden_states = [
+                            torch.stack(rhs, dim=1)
+                            for rhs in zip(*reshaped_hidden_states_)
+                        ]
+                else:
+                    loss /= ar_steps
+                    outputs.loss = loss
+            elif isinstance(ar_steps, list):
+                if self.output_all_steps:
+                    loss_ = []
+                    outputs_ = []
+                    hidden_states_ = []
+                    attentions_ = []
+                    reshaped_hidden_states_ = []
+                else:
+                    loss = 0
+                lead_time = inputs["time"]
+                for i in ar_steps:
+                    inputs = {
+                        **inputs,
+                        **{"time": lead_time * i},
+                    }
+                    outputs = self.call_step(**inputs)
+                    # if self.output_all_steps:
+                    #     outputs_.append(outputs.output.detach())
+                    if self.output_all_steps:
+                        outputs_.append(outputs.output) # .detach()
+                        if outputs.hidden_states is not None:
+                            hidden_states_.append(outputs.hidden_states)
+                        if outputs.attentions is not None:
+                            attentions_.append(outputs.attentions)
+                        if outputs.reshaped_hidden_states is not None:
+                            reshaped_hidden_states_.append(
+                                outputs.reshaped_hidden_states
+                            )
+                        if outputs.loss is not None:
+                            loss_.append(outputs.loss)
+                    else:
+                        if outputs.loss is not None:
+                            loss += outputs.loss
+                    inputs = {
+                        **inputs,
+                        **{
+                            "pixel_values": (
+                                outputs.output # .detach()
+                                if not channel_difference
+                                else torch.cat(
+                                    [
+                                        outputs.output.detach(), #.detach(),
+                                        inputs["pixel_values"][
+                                            :,
+                                            self.config.num_out_channels :,
+                                        ],
+                                    ],
+                                    dim=1,
+                                )
+                            )
+                        },
+                    }
+                if self.output_all_steps:
+                    outputs.output = torch.stack(outputs_, dim=1)
+                    if len(loss_) > 0:
+                        outputs.loss = torch.stack(loss_, dim=1)
+                    if len(hidden_states_) > 0:
+                        outputs.hidden_states = [
+                            torch.stack(hs, dim=1) for hs in zip(*hidden_states_)
+                        ]
+                    if len(attentions_) > 0:
+                        outputs.attentions = [
+                            torch.stack(att, dim=1) for att in zip(*attentions_)
+                        ]
+                    if len(reshaped_hidden_states_) > 0:
+                        outputs.reshaped_hidden_states = [
+                            torch.stack(rhs, dim=1)
+                            for rhs in zip(*reshaped_hidden_states_)
+                        ]
+                else:
+                    loss /= len(ar_steps)
+                    outputs.loss = loss
+            else:
+                raise ValueError(
+                    "num_ar_steps must be an integer or a list of integers."
+                )
+            outputs.output = outputs.output.moveaxis(1, 2)
+        else:
+            raise NotImplementedError("Conditioning is reuqired in this setup!")
+            outputs = self.call_step(**inputs)
+        return outputs.output

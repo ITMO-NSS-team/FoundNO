@@ -199,6 +199,7 @@ class UNO(nn.Module):
         self.operator_block = operator_block
         self.integral_operator = integral_operator
 
+
         # create positional embedding at the beginning of the model
         if positional_embedding == "grid":
             spatial_grid_boundaries = [[0.0, 1.0]] * self.n_dim

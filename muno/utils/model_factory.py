@@ -152,6 +152,7 @@ MODEL_REGISTRY = {
                 "non_linearity": torch.nn.functional.gelu,
             },
             {
+                "domain_padding": [0.25, 0., 0.],
                 "hidden_channels": 100,
                 "n_layers": 4,
                 "uno_n_modes": [[16, 24, 24]] * 4,
@@ -183,7 +184,7 @@ MODEL_REGISTRY = {
         "model": [_post_lift_mamba_lifting, CFNO, ChannelMLP],
         "params": [
             {
-                "width": 80,
+                "width": 90,
                 "use_mamba_kwargs": None,
                 "mamba_fallback_kernel": 9,
                 "padding": 0,
@@ -191,26 +192,29 @@ MODEL_REGISTRY = {
                 "non_linearity": torch.nn.functional.gelu,
             },
             {
-                "hidden_channels": 80,
+                "domain_padding": [0.25, 0., 0.],
+                "hidden_channels": 90,
                 "n_layers": 4,
-                "n_modes": {"t": 1, "x": 32}, # [10, 40, 40],
+                "cno_levels": 4,
+                "cno_blocks": 4,                
+                "n_modes": {"t": 12, "x": 22}, # [10, 40, 40],
                 "disable_lifting_and_projection": True,
                 "local_branch": "parallel", # parallel
                 "diff_kernels": "parallel",
                 "global_token": "off",
-                "autoregressive_mode": True,
-                "arch": "fno",
+                "autoregressive_mode": False,
+                "arch": "spatial-temporal",
                 "conv_module": SpectralConv,
                 "residual_u0": False
             }, 
             {
-                "hidden_channels": 80,
+                "hidden_channels": 90,
                 "n_layers": 2,
                 "n_dim": 3,
                 "non_linearity": torch.nn.functional.gelu,
             },
         ],
-    },    
+    },
     "adapted_fno_no_mamba": {
         "kind": "adapter_core_adapter",
         "model": [ChannelMLP, FNO, ChannelMLP],
@@ -236,6 +240,44 @@ MODEL_REGISTRY = {
             },
         ],
     },
+    "adapted_uno_no_mamba": {
+        "kind": "adapter_core_adapter",
+        "model": [ChannelMLP, UNO, ChannelMLP],
+        "params": [
+            {
+                "hidden_channels": 32,
+                "n_layers": 2,
+                "n_dim": 3,
+                "non_linearity": torch.nn.functional.gelu,
+            },
+            {
+                "domain_padding": [0.25, 0., 0.],
+                "hidden_channels": 100,
+                "n_layers": 4,
+                "uno_n_modes": [[16, 24, 24]] * 4,
+                "uno_out_channels": [100, 140, 140, 100],
+                "uno_scalings": [
+                    [1.0, 1.0, 1.0],
+                    [0.5, 0.5, 0.5],
+                    [1.0, 1.0, 1.0],
+                    # [1.0, 1.0, 1.0],
+                    [2.0, 2.0, 2.0],
+                ],
+                "non_linearity": torch.nn.functional.gelu,
+                "horizontal_skips_map": {3: 0,}, # 3: 1},
+                "channel_mlp_skip": "linear",
+                "disable_lifting_and_projection": True,
+                "conv_module": SpectralConv, # FactorizedDimensionSpectralConv # SpectralConv #
+                "implementation": 'reconstructed' 
+            }, 
+            {
+                "hidden_channels": 100,
+                "n_layers": 2,
+                "n_dim": 3,
+                "non_linearity": torch.nn.functional.gelu,
+            },
+        ],
+    },    
     "adapted_cfno_no_mamba": {
         "kind": "adapter_core_adapter",
         "model": [ChannelMLP, CFNO, ChannelMLP],
@@ -247,8 +289,11 @@ MODEL_REGISTRY = {
                 "non_linearity": torch.nn.functional.gelu,
             },
             {
+                "domain_padding": [0.25, 0., 0.],
                 "hidden_channels": 80,
                 "n_layers": 4,
+                "cno_levels": 4,
+                "cno_blocks": 4,                
                 "n_modes": {"t": 16, "x": 16}, # [10, 40, 40],
                 "disable_lifting_and_projection": True,
                 "local_branch": "parallel", # parallel
@@ -385,6 +430,25 @@ def _resolve_model_config(model_config):
         if "projection_layers" in model_config:
             resolved["params"][2]["n_layers"] = model_config["projection_layers"]
 
+        cfno_core_keys = (
+            "cno_levels",
+            "cno_blocks",
+            "cno_act_up",
+            "local_branch",
+            "diff_kernels",
+            "diff_kernel_size",
+            "diff_padding",
+            "global_token",
+            "arch",
+            "domain_padding",
+            "residual_u0",
+            "autoregressive_mode",
+        )
+        if spec["model"][1] is CFNO:
+            for key in cfno_core_keys:
+                if key in model_config and model_config[key] is not None:
+                    resolved["params"][1][key] = model_config[key]
+
     else:
         resolved["params"] = _merge_params(spec["params"], model_config.get("params"))
 
@@ -421,6 +485,8 @@ def build_model(loader_channels, model_config,
         model_cls = resolved["model"]
         if not isinstance(model_cls, type):
             model_cls = model_cls()
+        print(f"Building muno adapter-core-adapter model from {model_cls}.")
+
         params = _filter_init_params(model_cls, resolved["params"])
         validateOperator(model_cls, ["in_channels", "out_channels"] + list(params.keys()))
 
@@ -437,6 +503,7 @@ def build_model(loader_channels, model_config,
 
     if resolved["kind"] == "adapter_core_adapter":
         model_classes = resolved["model"]
+        print(f"Building muno adapter-core-adapter model from {model_classes}.")
         params = resolved["params"]
 
         lifting_cls, core_cls, projection_cls = model_classes

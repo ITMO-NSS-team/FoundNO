@@ -1,4 +1,7 @@
-from typing import Tuple, List, Union, Literal, Dict, Any, Final
+import os
+import tempfile
+
+from typing import Tuple, List, Union, Literal, Dict, Any, Final, Optional
 from types import BuiltinFunctionType
 
 import numpy as np
@@ -12,6 +15,9 @@ from functools import singledispatchmethod
 
 from collections.abc import Callable, Iterator, Mapping
 
+from neuralop.layers.padding import DomainPadding
+from neuralop.layers.channel_mlp import ChannelMLP
+
 import torch
 from tensordict import TensorDict, make_tensordict
 import torch.nn as nn
@@ -20,7 +26,27 @@ from torch.nn.parameter import Parameter
 from muno.layers.skips import SkipLike
 from muno.data.benchmarks.multiphysics_loaders import getSkipsChannel
 from muno.layers.embeddings import GridEmbeddingND
+from muno.models.mamba_fno import PostLiftMambaLifting as PostLiftMambaLiftingV0
 
+import importlib.util
+import inspect
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_class_from_file(relative_path, class_name):
+    module_path = PROJECT_ROOT / relative_path
+    module_name = f"_foundno_dynamic_{module_path.stem}_{class_name.lower()}"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, class_name)
+
+def _post_lift_mamba_lifting():
+    return _load_class_from_file("muno/models/mamba_fno.py", "PostLiftMambaLifting")
         
         # sig = inspect.signature(combinator)
         # assert 
@@ -83,9 +109,18 @@ class Muno(nn.Module):
             self._empty = False
         elif core is None and single_model is not None:
             self._single_model = True
-            self._liftings, self._projections = None, None            
+            self._liftings, self._projections = [], []            
             self._core = single_model
             self._empty = False
+            self._skip_handlers: List[Dict[int, SkipLike]] = [{}]
+            self._adapters_set = True
+        # for name, param in self.named_parameters():
+        #     print(f"Layer: {name} | Size: {param.size()} | Values : {param.data}", end = '\n')
+        # tpoc = 0
+        # for param in self.parameters():
+        #     tpoc += 1
+        # print(f'tpoc: {tpoc}')
+
 
     # def setSkip(self, skip: torch.nn.Module, mode: str, skip_from: int, skip_to: int):
     #     self._horizontal_skips_map[]
@@ -102,7 +137,7 @@ class Muno(nn.Module):
         self._liftings.append(lifting)
         self._projections.append(projection)
         
-        if skip is None:
+        if skip is not None:
             assert isinstance(skip, dict), \
                 'Skip must be passed as a DICT of format int: SkipLike-object.'
             assert all([isinstance(key, int) for key in skip.keys()]), \
@@ -123,6 +158,7 @@ class Muno(nn.Module):
             raise TypeError("Incorrect type of skips passed into Muno.setSkips!")
 
     def to(self, device):
+        super().to(device=device)
         if not self._single_model:
             for idx in range(self.adapters_num):
                 self._liftings[idx].to(device=device)
@@ -252,10 +288,14 @@ class Muno(nn.Module):
 
 
     def _forward_simple(self, x: torch.Tensor, adapter_idx: int = 0, output_shape = None, **kwargs):
+        # pad = DomainPadding(domain_padding = [0.25,] + [0.]*(x.ndim - 3))
+        # x  = pad.pad(x)
+
         #  skip_handlers: List[Dict[Tuple[int, int, int, str], SkipLike]] = None,
         if len(self._skip_handlers) == 0 or self._skip_handlers is None: # len(self._skip_handlers) != 0 and 
             self._skip_handlers = [{} for _ in self._liftings]
-            
+
+        # print(f'self._skip_handlers[adapter_idx]: {self._skip_handlers[adapter_idx]}')
         if any([-2 == skip.info()[1] for skip in self._skip_handlers[adapter_idx].values()]): # len(self._skip_handlers) != 0 and 
             skips_channels = getSkipsChannel(self._skip_handlers[adapter_idx], lambda x: x.origin == -2)
 
@@ -296,6 +336,7 @@ class Muno(nn.Module):
         if not self._single_model:
             x = self._projections[adapter_idx](x) # add **kwargs processor
 
+        # x = pad.unpad(x)
         return x
 
     def _forward_autoreg(self, x: torch.Tensor, adapter_idx: int = 0, output_shape = None, **kwargs):
@@ -383,39 +424,82 @@ class Muno(nn.Module):
 
             return cls(liftings = input_adapters, core = main_fno, projections = output_adapters)
 
-    def save(self, model_path: Union[str, Tuple[str, List[str]]], _SAVE_LOAD_PARAMS: dict = {}):
+
+    @staticmethod
+    def _atomic_save(obj, path: str, save_kwargs: dict) -> None:
+        path = os.path.abspath(path)
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+
+        # mkstemp gives us a unique name and an open fd on the *same* filesystem
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=os.path.basename(path) + ".",
+            suffix=".tmp",
+            dir=directory,
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                torch.save(obj=obj, f=f, pickle_module=dill, **save_kwargs)
+                f.flush()
+                os.fsync(f.fileno())          # flush kernel buffers before rename
+
+            os.replace(tmp_path, path)        # <- atomic swap, near-instant
+
+            # Optional: fsync the directory so the rename is durable across power loss.
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+
+        except BaseException:
+            # Covers KeyboardInterrupt, exceptions from torch.save, etc.
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
+
+    def save(self, model_path: Union[str, Tuple[str, List[str]]], _SAVE_LOAD_PARAMS: Optional[dict] = None):
+        if _SAVE_LOAD_PARAMS is None:
+            _SAVE_LOAD_PARAMS = {}
+        
         if self._single_model:
             assert isinstance(model_path, str), 'Saving of a single model requires a single path str argument'
-            torch.save(obj=self._core, f=model_path, pickle_module=dill, **_SAVE_LOAD_PARAMS)
+            self._atomic_save(obj=self._core, path=model_path, save_kwargs=_SAVE_LOAD_PARAMS)
         else:
             assert isinstance(model_path, tuple) and len(model_path) == 3, \
                 'Saving lifting-main part-projection model requires tuple of str arg with len 3'
-            torch.save(obj=self._core, f=model_path[1], pickle_module=dill, **_SAVE_LOAD_PARAMS)
+            self._atomic_save(obj=self._core, path=model_path[1], save_kwargs=_SAVE_LOAD_PARAMS)
 
             if isinstance(model_path[0], str):
                 assert isinstance(model_path[2], str), \
                     'If a string is a path for lifting model, a string has to be a path for proj. too.'
                 warnings.warn("Saving a single lifting and projection.")
-                torch.save(obj=self._liftings[0], pickle_module=dill, f=model_path[0], **_SAVE_LOAD_PARAMS)
-                torch.save(obj=self._projections[0], pickle_module=dill, f=model_path[2], **_SAVE_LOAD_PARAMS)
+                self._atomic_save(obj=self._liftings[0], path=model_path[0], save_kwargs=_SAVE_LOAD_PARAMS)
+                self._atomic_save(obj=self._projections[0], path=model_path[2], save_kwargs=_SAVE_LOAD_PARAMS)
 
             elif isinstance(model_path[0], (list, tuple)):
                 assert (isinstance(model_path[2], (list, tuple)) and len(model_path[0]) == len(model_path[2])), \
                     'If a list/tuple is a path for lifting model, a list/tuple has to be a path for proj. too.'
                 assert self.adapters_num == len(model_path[2]), 'Mismatching numbers of filenames and submodels.'
                 for idx in range(len(model_path[0])):
-                    torch.save(obj=self._liftings[idx], pickle_module=dill, f=model_path[0][idx],
-                               **_SAVE_LOAD_PARAMS)
-                    torch.save(obj=self._projections[idx], pickle_module=dill, f=model_path[2][idx],
-                               **_SAVE_LOAD_PARAMS)
+                    self._atomic_save(obj=self._liftings[idx], path=model_path[0][idx],
+                                      save_kwargs=_SAVE_LOAD_PARAMS)
+                    self._atomic_save(obj=self._projections[idx], path=model_path[2][idx],
+                                      save_kwargs=_SAVE_LOAD_PARAMS)
                     if len(self._skip_handlers) > 0 and self._skip_handlers[idx] is not None:
-                        for skip_idx, skip_key in enumerate(self._skip_handlers[idx].values()):
+                        for skip_idx, _ in enumerate(self._skip_handlers[idx].values()):
                             try:
                                 skip_path_init: str = model_path[3][idx]
                                 skip_path = skip_path_init.removesuffix(".pt")
                                 skip_path += f'_{skip_idx}.pt'
-                                torch.save(obj=self._skip_handlers[idx][skip_idx], pickle_module=dill, f=skip_path,
-                                           **_SAVE_LOAD_PARAMS)
+                                self._atomic_save(obj=self._skip_handlers[idx][skip_idx], path=skip_path,
+                                                  save_kwargs=_SAVE_LOAD_PARAMS)
                             except BaseException as excptn:
                                 warnings.warn(f"Failed to save skip {idx}-{skip_idx} due to {excptn.__cause__}")
 
@@ -428,6 +512,40 @@ class Muno(nn.Module):
         parallelized = torch.nn.DataParallel(self, device_ids = devices, dim = dim)
         parallelized.to(devices[0])
         return parallelized
+
+def getWeightsToSparsify(model: Muno) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    '''
+    Method to get weights to sparsify: last layer of the liftings' and the first of the projections' ChannelMLPs.
+    '''
+    assert isinstance(model, Muno), f'Expected Muno, got {type(model)}.'
+    if model._single_model:
+        device = model._core.device()
+        return torch.Tensor([], device = device)
+    else:
+        weights = []
+        for lift, proj in zip(model._liftings, model._projections):
+            adapter_weights = []
+            if isinstance(lift, ChannelMLP):
+                adapter_weights.append(lift.fcs[-1].weight) # , proj.fcs[0].weight) 
+            elif isinstance(lift, nn.Linear):
+                adapter_weights.append(lift.weight) # , proj.fcs[0].weight)
+            else:
+            # elif isinstance(lift, (PostLiftMambaLiftingV0, _post_lift_mamba_lifting())):
+                try:
+                    adapter_weights.append(lift.lifting.fcs[-1].weight) # , proj.fcs[0].weight)                
+                except:
+                    raise TypeError(f"Unknown lifting type: expected ChannelMLP, PostLiftMambaLifting (or {_post_lift_mamba_lifting()}) " +
+                                    f"or nn.Linear, got {type(lift)}.")
+
+            if isinstance(proj, ChannelMLP):
+                adapter_weights.append(proj.fcs[0].weight) # , proj.fcs[0].weight)
+            elif isinstance(proj, nn.Linear):
+                adapter_weights.append(proj.weight) # , proj.fcs[0].weight)
+            else:
+                raise TypeError(f"Unknown projection type: expected ChannelMLP or nn.Linear, got {type(proj)}.")            
+            weights.append(tuple(adapter_weights))
+
+        return weights
 
 class CompositeMuno(nn.Module):
     def __init__(self, models: torch.nn.ModuleList, *args, **kwargs):

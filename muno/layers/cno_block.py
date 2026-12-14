@@ -117,6 +117,7 @@ class ConvBlock(nn.Module):
         else:
             to_unsqueeze = False
 
+        # print(f'ConvBlock: ')
         x = x + self.act(self.conv(x))
 
         if to_unsqueeze:

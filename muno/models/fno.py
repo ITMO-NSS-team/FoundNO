@@ -267,24 +267,24 @@ class FNO(BaseModel, name="FNO"):
                               expected one of 'grid', GridEmbeddingND"
             )
 
-        if not self._disable_lifting_and_projection:
+        # if not self._disable_lifting_and_projection:
             ## Domain padding
-            if domain_padding is not None and (
-                (isinstance(domain_padding, list) and sum(domain_padding) > 0)
-                or (isinstance(domain_padding, (float, int)) and domain_padding > 0)
-            ):
-                self.domain_padding = DomainPadding(
-                    domain_padding=domain_padding,
-                    resolution_scaling_factor=resolution_scaling_factor,
-                )
-            else:
-                self.domain_padding = None
+        if domain_padding is not None and (
+            (isinstance(domain_padding, list) and sum(domain_padding) > 0)
+            or (isinstance(domain_padding, (float, int)) and domain_padding > 0)
+        ):
+            self.domain_padding = DomainPadding(
+                domain_padding=domain_padding,
+                resolution_scaling_factor=resolution_scaling_factor,
+            )
+        else:
+            self.domain_padding = None
 
-            ## Resolution scaling factor
-            if resolution_scaling_factor is not None:
-                if isinstance(resolution_scaling_factor, (float, int)):
-                    resolution_scaling_factor = [resolution_scaling_factor] * self.n_layers
-            self.resolution_scaling_factor = resolution_scaling_factor
+        ## Resolution scaling factor
+        if resolution_scaling_factor is not None:
+            if isinstance(resolution_scaling_factor, (float, int)):
+                resolution_scaling_factor = [resolution_scaling_factor] * self.n_layers
+        self.resolution_scaling_factor = resolution_scaling_factor
 
         # TODO: dynamic init, according to types, implement via inspect
         ## FNO blocks

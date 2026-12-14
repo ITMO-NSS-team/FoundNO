@@ -4,19 +4,6 @@ import json
 from datetime import datetime
 from pathlib import Path
 import sys
-import os
-
-# import socket
-
-# def findFreePort():
-#     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-#         s.bind(('', 0))
-#         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-#         return s.getsockname()[1]
-
-# os.environ['MASTER_ADDR'] = 'localhost'
-# os.environ['MASTER_PORT'] = str(findFreePort())
-# print(f'USING MASTER PORT {os.environ["MASTER_PORT"]}')
 
 import torch
 from torch.utils.data import DataLoader
@@ -28,23 +15,25 @@ sys.path.append(str(PROJECT_ROOT))
 from muno.utils.seed import set_global_seed
 from muno.data.benchmarks.config_io import load_yaml_config
 from muno.data.benchmarks.multiphysics_loaders import (
-    build_multitask_loaders,
+    build_multitask_datasets,
     getLoadersChannels,
-    build_multitask_datasets
 )
 
 from muno.data.benchmarks.datasets import MultiPhysicsDataset
 from muno.data.benchmarks.normalization import build_data_processors
 from muno.data.benchmarks.inspections import inspect_tasks
 from muno.utils.custom_trainer import Trainer
-from muno.utils.training_utils import BalancedRelL2Loss
-from muno.utils.model_factory import build_model
+from muno.utils.training_utils import GenericLoss
+from muno.utils.metrics_physical import spectral_nrmse
+from muno.utils.metrics import nrmse
+from muno.utils.model_factory import build_model, load_from_dir
 from muno.data.benchmarks.evaluation import (
     evaluate_multitask_loaders,
     save_metrics,
 )
 
 from muno.models.muno import Muno
+
 
 def resolve_path(path):
     path = Path(path)
@@ -69,6 +58,9 @@ def write_run_metadata(output_dir, config_path, config, task_metadata, loader_ch
 
 
 def save_data_processors(data_processors, output_dir):
+    if data_processors is None:
+        return
+
     normalizer_dir = output_dir / "normalizers"
     normalizer_dir.mkdir(parents=True, exist_ok=True)
 
@@ -85,16 +77,28 @@ def save_data_processors(data_processors, output_dir):
                 out_normalizer = copy.deepcopy(processor.out_normalizer).cpu()
                 out_normalizer.to_file(str(normalizer_dir / f"output_normalizer_{idx}.pkl"))
     else:
-        print(f'data_processors: {data_processors}, in: {data_processors.in_normalizer}, out {data_processors.out_normalizer}')
-        in_normalizer = copy.deepcopy(data_processors.in_normalizer)
-        in_normalizer.to('cpu')
-        out_normalizer = copy.deepcopy(data_processors.out_normalizer)
-        out_normalizer.to('cpu')
+        print(
+            f"data_processors: {data_processors}, "
+            f"in: {data_processors.in_normalizer}, "
+            f"out: {data_processors.out_normalizer}"
+        )
+        if data_processors.in_normalizer is not None:
+            in_normalizer = copy.deepcopy(data_processors.in_normalizer)
+            in_normalizer.to("cpu")
+            in_names = [
+                str(normalizer_dir / f"input_normalizer_{idx}.pkl")
+                for idx in range(len(in_normalizer))
+            ]
+            in_normalizer.to_file(in_names)
 
-        in_names = [str(normalizer_dir / f"input_normalizer_{idx}.pkl") for idx in range(len(in_normalizer))]
-        out_names = [str(normalizer_dir / f"output_normalizer_{idx}.pkl") for idx in range(len(out_normalizer))]
-        in_normalizer.to_file(in_names)
-        out_normalizer.to_file(out_names)
+        if data_processors.out_normalizer is not None:
+            out_normalizer = copy.deepcopy(data_processors.out_normalizer)
+            out_normalizer.to("cpu")
+            out_names = [
+                str(normalizer_dir / f"output_normalizer_{idx}.pkl")
+                for idx in range(len(out_normalizer))
+            ]
+            out_normalizer.to_file(out_names)
 
     print(f"normalizers saved to: {normalizer_dir}")
 
@@ -138,17 +142,19 @@ def parse_args():
     parser.add_argument("--device", type=int, default=0, help="Index of the used GPU device.")
 
     parser.add_argument("--core-checkpoint", default=None, help="Path to pre-trained core checkpoints.")
-    parser.add_argument("--lift-checkpoint-dir", default=None, help="Path to pre-trained core checkpoints.")
-    parser.add_argument("--proj-checkpoint-dir", default=None, help="Path to pre-trained core checkpoints.")
+    parser.add_argument("--lift-checkpoint-dir", default=None, help="Path to pre-trained lifting checkpoints.")
+    parser.add_argument("--proj-checkpoint-dir", default=None, help="Path to pre-trained projection checkpoints.")
+    parser.add_argument("--skip-checkpoint-dir", default=None, help="Path to pre-trained skip checkpoints.")
 
     parser.add_argument("--run-name", default=None, help="Name, with which the training results will be stored.")
     parser.add_argument("--output-root", default=None)
     return parser.parse_args()
 
-def loadData(task_configs): # , seed = None
-    # TODO: add processor for download = False
-    train_set, val_set, test_set, task_metadata = build_multitask_datasets(task_configs) # , seed = seed
+
+def loadData(task_configs, seed=None):
+    train_set, val_set, test_set, task_metadata = build_multitask_datasets(task_configs, seed=seed)
     return train_set, val_set, test_set, task_metadata
+
 
 def main():
     args = parse_args()
@@ -165,13 +171,17 @@ def main():
         )
         print(f"seed: {seed}")
 
+    sampler_seed = 0 if seed is None else int(seed)
+
     training_config = config.get("training", {})
     model_config = config.get("model", {})
 
     epochs = args.epochs if args.epochs is not None else training_config.get("epochs", 1)
-    # device = args.device if args.device is not None else training_config.get("device", "cuda")
 
-    device = f'cuda:{args.device}' #[i for i in range(torch.cuda.device_count())] #[int(arg) for arg in devices]
+    if training_config.get("device") == "cpu" or not torch.cuda.is_available():
+        device = torch.device("cpu")
+    else:
+        device = torch.device(f"cuda:{args.device}")
 
     output_config = config.get("output", {})
     output_root = (
@@ -187,6 +197,16 @@ def main():
     log_dir = output_dir / "logs"
 
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    checkpoint_core_dir = checkpoint_dir / "core"
+    checkpoint_core_dir.mkdir(parents=True, exist_ok=True)
+
+    checkpoint_lift_dir = checkpoint_dir / "lift"
+    checkpoint_lift_dir.mkdir(parents=True, exist_ok=True)
+
+    checkpoint_proj_dir = checkpoint_dir / "proj"
+    checkpoint_proj_dir.mkdir(parents=True, exist_ok=True)
+
     log_dir.mkdir(parents=True, exist_ok=True)
 
     task_configs = config["tasks"]
@@ -194,46 +214,72 @@ def main():
     if inspections_config.get("enabled", False):
         inspect_tasks(
             task_configs,
-            output_dir / "inspections"
+            output_dir / "inspections",
         )
 
-    train_set, val_set, test_set, metadata = loadData(task_configs)
-    train_set = MultiPhysicsDataset(train_set)
-    val_set   = MultiPhysicsDataset(val_set)
-    test_set  = MultiPhysicsDataset(test_set)
+    train_datasets, val_datasets, test_datasets, metadata = loadData(task_configs, seed=seed)
 
-    train_loader = DataLoader(dataset = train_set, shuffle = False)
-    val_loader   = DataLoader(dataset = val_set,   shuffle = False)
-    test_loader  = DataLoader(dataset = test_set,  shuffle = False)    
+    TRAINER_BATCH_SIZE = 1
+    VAL_BATCH_SIZE = 1
+
+    train_set = MultiPhysicsDataset(train_datasets)
+    val_set = MultiPhysicsDataset(val_datasets)
+    test_set = MultiPhysicsDataset(test_datasets)
+
+    train_generator = torch.Generator()
+    train_generator.manual_seed(sampler_seed)
+
+    train_loader = DataLoader(
+        dataset=train_set,
+        batch_size=TRAINER_BATCH_SIZE,
+        shuffle=True,
+        generator=train_generator,
+    )
+    val_loader = DataLoader(dataset=val_set, batch_size=VAL_BATCH_SIZE, shuffle=False)
+    test_loader = DataLoader(dataset=test_set, shuffle=False)
 
     loader_channels = getLoadersChannels(train_loader)
     print("loader_channels:", loader_channels)
+    print(f"train_set lengths: {train_set._data_lens}")
 
     write_run_metadata(output_dir, config_path, config, metadata, loader_channels)
 
     CORE_IDX = 0
     core_checkpoint = load_from_dir(args.core_checkpoint)[CORE_IDX] if args.core_checkpoint is not None else None
     liftings = load_from_dir(args.lift_checkpoint_dir) if args.lift_checkpoint_dir is not None else None
-    projections = load_from_dir(args.lift_checkpoint_dir) if args.proj_checkpoint_dir is not None else None
+    projections = load_from_dir(args.proj_checkpoint_dir) if args.proj_checkpoint_dir is not None else None
 
-    model_blocks = build_model(loader_channels, model_config, 
-                               core_checkpoint, liftings, projections)
-
-    if not isinstance(model_blocks, tuple):
-        print(f'Currently, we are aimed only on lifting-core-projections architectures, instead got a single model {type(model_blocks)}.')
-
+    model_blocks = build_model(
+        loader_channels,
+        model_config,
+        core_checkpoint,
+        liftings,
+        projections,
+    )
 
     if isinstance(model_blocks, tuple):
-        model = Muno(liftings = model_blocks[0], core = model_blocks[1], projections = model_blocks[2])
+        model = Muno(
+            liftings=model_blocks[0],
+            core=model_blocks[1],
+            projections=model_blocks[2],
+            rollover_mode="rollout",
+        )
     else:
-        model = Muno(single_model = model_blocks)
+        print(
+            f"Currently, we are aimed only on lifting-core-projections architectures, "
+            f"instead got a single model {type(model_blocks)}."
+        )
+        model = Muno(single_model=model_blocks)
 
-    DEFAULT_MODE = 'pretrain' # insert selection of the mode from a config
+    model.to(device=device)
+
+    DEFAULT_MODE = "pretrain"  # insert selection of the mode from a config
     model.setMode(DEFAULT_MODE)
 
-    trainer = Trainer(backup_loc=str(checkpoint_dir)) # , devices=devices
+    trainer = Trainer(backup_loc=str(checkpoint_dir), enforce_channel_sparsity=False)
+    trainer.setSampleVisPath(path=output_dir / "vis")
 
-    trainer.gradient_accumulation_steps = int(training_config["gradient_accumulation_steps"])
+    trainer.gradient_accumulation_steps = int(training_config.get("gradient_accumulation_steps", 1))
     print(f"gradient_accumulation_steps: {trainer.gradient_accumulation_steps}")
 
     trainer.setLogger(filename=str(log_dir / "train.log"))
@@ -248,41 +294,41 @@ def main():
     trainer.buildModel(model)
     trainer.to(device)
 
-    # trainer.save_paths = (
-    #     [str(checkpoint_dir / f"lift_{idx}.pt") for idx in range(len(train_loader))],
-    #     str(checkpoint_dir / "core.pt"),
-    #     [str(checkpoint_dir / f"proj_{idx}.pt") for idx in range(len(train_loader))]
-    # )
-
-    trainer.save_paths = (
-        [str(checkpoint_dir / f"lift_{idx}.pt") for idx in range(len(model_blocks[0]))],
-        str(checkpoint_dir / "core.pt"),
-        [str(checkpoint_dir / f"proj_{idx}.pt") for idx in range(len(model_blocks[0]))]
-    )
+    if isinstance(model_blocks, tuple):
+        trainer.save_paths = (
+            [str(checkpoint_lift_dir / f"lift_{idx}.pt") for idx in range(len(model_blocks[0]))],
+            str(checkpoint_core_dir / "core.pt"),
+            [str(checkpoint_proj_dir / f"proj_{idx}.pt") for idx in range(len(model_blocks[0]))],
+        )
+    else:
+        trainer.save_paths = str(checkpoint_core_dir / "model.pt")
 
     trainer.buildOptimizer(
         n_dim=model_config.get("n_dim", 2),
         params_scheduler=build_scheduler_config(training_config, epochs),
         params_opt=build_optimizer_config(training_config),
-        trainer_loss=BalancedRelL2Loss()
+        trainer_loss=[GenericLoss(nrmse), GenericLoss(spectral_nrmse)],
     )
 
+    # Fit normalizers directly from the un-oversampled per-task train_datasets list.
     data_processors = build_data_processors(
-        train_loader,
+        train_datasets,
         config=config.get("normalization"),
-        device=device
+        device=device,
+        seed=sampler_seed,
     )
+    print(f"build_data_processors result is {type(data_processors)} : {data_processors}")
     save_data_processors(data_processors, output_dir)
 
-    print('-' * 30)
-    print(f'Training model on devices {device}.')
-    print('-' * 30)
+    print("-" * 30)
+    print(f"Training model on device {device}.")
+    print("-" * 30)
 
     trainer.train(
         train_loader=train_loader,
         val_loader=val_loader,
         train_epochs=epochs,
-        data_processor=data_processors
+        data_processor=data_processors,
     )
 
     metrics_config = config.get("metrics", {})
@@ -296,12 +342,12 @@ def main():
             data_processors=data_processors,
             task_metadata=metadata,
             metrics_config=metrics_config,
-            split_name="val"
+            split_name="val",
         )
         save_metrics(
             val_metrics,
             output_dir=output_dir,
-            filename_stem="val_metrics"
+            filename_stem="val_metrics",
         )
 
         test_metrics = evaluate_multitask_loaders(
@@ -310,12 +356,12 @@ def main():
             data_processors=data_processors,
             task_metadata=metadata,
             metrics_config=metrics_config,
-            split_name="test"
+            split_name="test",
         )
         save_metrics(
             test_metrics,
             output_dir=output_dir,
-            filename_stem="test_metrics"
+            filename_stem="test_metrics",
         )
 
     print("done")

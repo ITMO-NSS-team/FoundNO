@@ -172,7 +172,7 @@ DIFF_MODES: Final         = ('off', 'parallel')
 
 class CFNO(FNO):
     def __init__(self, in_channels, out_channels, n_modes=(12, 32, 32), width=64,
-                 n_layers=4, rank=1.00, domain_padding=0.15, autoregressive_mode: bool = False, temporal='auto',
+                 n_layers=4, rank=1.00, domain_padding=None, autoregressive_mode: bool = False, temporal='auto',
                  d_state=16, d_conv=4, dropout=0.1, residual_u0=True, disable_lifting_and_projection: bool = False,
                  arch: Literal[ARCHS] = 'temporal', global_token: Literal[GLOBAL_TOKEN_MODES]='off',
                  local_branch: Literal[LOCAL_MODES] ='off', # PyLance errors here are ghost, Final saves!
@@ -343,8 +343,8 @@ class CFNO(FNO):
             h = h_local
         else:
             h_in = h
-            # if self.domain_padding is not None:
-            #     h = self.domain_padding.pad(h)
+            if self.domain_padding is not None:
+                h = self.domain_padding.pad(h)
             # grid_width: шаг сетки в нормированных координатах [0,1].
             # Спектральная часть его не видит, а дифференциальному ядру он
             # нужен для корректной нормировки (сходимость при h->0).
@@ -354,8 +354,8 @@ class CFNO(FNO):
                 h, _ = self.fno_blocks(h, i)
                 if self.diff is not None:
                     h = h + self.diff_alpha[i] * self.diff[i](h_in, gw)
-            # if self.domain_padding is not None:
-            #     h = self.domain_padding.unpad(h)
+            if self.domain_padding is not None:
+                h = self.domain_padding.unpad(h)
             if h_local is not None:
                 h = h + self.cno_alpha * h_local
 

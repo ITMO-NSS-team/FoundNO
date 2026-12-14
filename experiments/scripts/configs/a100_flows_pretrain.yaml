@@ -34,16 +34,19 @@ tasks:
       physics_name: 2d_cfd
 
       extra_channels:
-        - name: grid_txy_normalize
+        - name: grid_txy_custom
           type: coordinates
           source: custom
           axes: [ t, x, y ]
-          normalize: true
+          normalize: false
           target: x
-
+          ranges:
+            t: [ 0., 1. ]
+            x: [ 0., 1. ]
+            y: [ 0., 1. ]
     trajectory_selection:
-      count: 2000
-      strategy: first
+      count: 3000
+      strategy: random
       seed: 42
     split:
       type: ratios
@@ -116,6 +119,23 @@ tasks:
       physics_name: ce
       input_channel_indices: [0, 1, 2, 3, 4]
       output_channel_indices: [0, 1, 2, 3, 4]
+
+      extra_channels:
+        - name: grid_txy_custom
+          type: coordinates
+          source: custom
+          axes: [ t, x, y ]
+          normalize: false
+          target: x
+          ranges:
+            t: [ 0., 1. ]
+            x: [ 0., 1. ]
+            y: [ 0., 1. ]
+
+    trajectory_selection:
+      count: 3000
+      strategy: random
+      seed: 42
     split:
       type: ratios
       train: 0.8
@@ -173,10 +193,24 @@ tasks:
       physics_name: ns
       input_channel_indices: [0, 1, 2]
       output_channel_indices: [0, 1, 2]
-#    trajectory_selection:
-#      fraction: 0.4
-#      strategy: random
-#      seed: 42
+
+      extra_channels:
+        - name: grid_txy_custom
+          type: coordinates
+          source: custom
+          axes: [ t, x, y ]
+          normalize: false
+          target: x
+          ranges:
+            t: [ 0., 1. ]
+            x: [ 0., 1. ]
+            y: [ 0., 1. ]
+
+    trajectory_selection:
+      count: 3000
+      strategy: random
+      seed: 42
+
     split:
       type: ratios
       train: 0.8
@@ -202,44 +236,16 @@ tasks:
         shuffle: false
         drop_last: false
 
-  - name: pdebench_ns_incom
+  - name: pdebench_2d_reacdiff
     source:
       location: url
-      format: concat_hdf5
-      variable_path: velocity
-      sample_dim: 0
+      format: hdf5_grouped
+      variable_path: data
+      url: https://darus.uni-stuttgart.de/api/access/datafile/133017
+      path: /workspace/data/PDEBench_data/2D_ReacDiff/2D_diff-react_NA_NA.h5
       axis_selection:
         0:
-          linspace: [0, 500, 16]
-        1:
-          slice: [0, 512, 4]
-        2:
-          slice: [0, 512, 4]
-      files:
-        - filename: ns_incom_inhom_2d_512-0.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/133280
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-0.h5
-        - filename: ns_incom_inhom_2d_512-1.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/136439
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-1.h5
-        - filename: ns_incom_inhom_2d_512-10.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/133309
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-10.h5
-        - filename: ns_incom_inhom_2d_512-25.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/133619
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-25.h5
-        - filename: ns_incom_inhom_2d_512-50.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/133678
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-50.h5
-        - filename: ns_incom_inhom_2d_512-75.h5
-          url: https://darus.uni-stuttgart.de/api/access/datafile/133694
-          path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-75.h5
-        # - filename: ns_incom_inhom_2d_512-100.h5
-        #   url: https://darus.uni-stuttgart.de/api/access/datafile/133267
-        #   path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-100.h5
-        # - filename: ns_incom_inhom_2d_512-150.h5
-        #   url: https://darus.uni-stuttgart.de/api/access/datafile/133602
-        #   path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-150.h5
+          linspace: [0, 30, 1]
     adapter:
       type: temporal
       variable_name: null
@@ -249,7 +255,276 @@ tasks:
       output_time_indices: all
       flatten_time_to_channels: false
       benchmark_name: PDEBench
-      physics_name: ns_incom
+      physics_name: 2d_reacdiff
+    extra_channels:
+      - name: grid_txy_custom
+        type: coordinates
+        source: custom
+        axes: [ t, x, y ]
+        normalize: false
+        target: x
+        ranges:
+          t: [ 0., 1. ]
+          x: [ 0., 1. ]
+          y: [ 0., 1. ]
+
+    trajectory_selection:
+      count: 1000
+      strategy: random
+      seed: 42          
+    split:
+      type: ratios
+      train: 0.7
+      val: 0.1
+      test: 0.2
+    loaders:
+      train:
+        batch_size: 16
+        num_workers: 0
+        pin_memory: false
+        shuffle: true
+        drop_last: true
+      val:
+        batch_size: 32
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+      test:
+        batch_size: 32
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+
+  - name: pdebench_swe
+    source:
+      location: url
+      format: hdf5_grouped
+      variable_path: data
+      url: https://darus.uni-stuttgart.de/api/access/datafile/133021
+      path: /workspace/data/PDEBench_data/SWE/2D_rdb_NA_NA.h5
+      axis_selection:
+        0:
+          linspace: [0, 30, 1]
+    adapter:
+      type: temporal
+      variable_name: null
+      data_order: TXYC
+      temporal_mode: initial_to_trajectory
+      input_time_index: 0
+      output_time_indices: all
+      flatten_time_to_channels: false
+      benchmark_name: PDEBench
+      physics_name: swe
+      extra_channels:
+        - name: grid_txy_custom
+          type: coordinates
+          source: custom
+          axes: [ t, x, y ]
+          normalize: false
+          target: x
+          ranges:
+            t: [ 0., 1. ]
+            x: [ -2.5, 2.5 ]
+            y: [ -2.5, 2.5 ]
+
+    trajectory_selection:
+      count: 1000
+      strategy: random
+      seed: 42
+    split:
+      type: ratios
+      train: 0.7
+      val: 0.1
+      test: 0.2
+    loaders:
+      train:
+        batch_size: 16
+        num_workers: 0
+        pin_memory: false
+        shuffle: true
+        drop_last: true
+      val:
+        batch_size: 32
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+      test:
+        batch_size: 32
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+
+
+  # - name: pdebench_ns_incom
+  #   source:
+  #     location: url
+  #     format: concat_hdf5
+  #     variable_path: velocity
+  #     sample_dim: 0
+  #     axis_selection:
+  #       0:
+  #         linspace: [0, 500, 16]
+  #       1:
+  #         slice: [0, 512, 4]
+  #       2:
+  #         slice: [0, 512, 4]
+  #     files:
+  #       - filename: ns_incom_inhom_2d_512-0.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/133280
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-0.h5
+  #       - filename: ns_incom_inhom_2d_512-1.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/136439
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-1.h5
+  #       - filename: ns_incom_inhom_2d_512-10.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/133309
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-10.h5
+  #       - filename: ns_incom_inhom_2d_512-25.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/133619
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-25.h5
+  #       - filename: ns_incom_inhom_2d_512-50.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/133678
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-50.h5
+  #       - filename: ns_incom_inhom_2d_512-75.h5
+  #         url: https://darus.uni-stuttgart.de/api/access/datafile/133694
+  #         path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-75.h5
+  #       # - filename: ns_incom_inhom_2d_512-100.h5
+  #       #   url: https://darus.uni-stuttgart.de/api/access/datafile/133267
+  #       #   path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-100.h5
+  #       # - filename: ns_incom_inhom_2d_512-150.h5
+  #       #   url: https://darus.uni-stuttgart.de/api/access/datafile/133602
+  #       #   path: /workspace/data/PDEBench_data/NS_Incom/ns_incom_inhom_2d_512-150.h5
+  #   adapter:
+  #     type: temporal
+  #     variable_name: null
+  #     data_order: TXYC
+  #     temporal_mode: initial_to_trajectory
+  #     input_time_index: 0
+  #     output_time_indices: all
+  #     flatten_time_to_channels: false
+  #     benchmark_name: PDEBench
+  #     physics_name: ns_incom
+
+  #     extra_channels:
+  #       - name: grid_txy_custom
+  #         type: coordinates
+  #         source: custom
+  #         axes: [ t, x, y ]
+  #         normalize: false
+  #         target: x
+  #         ranges:
+  #           t: [ 0., 1. ]
+  #           x: [ 0., 1. ]
+  #           y: [ 0., 1. ]
+
+  #   trajectory_selection:
+  #     count: 1000
+  #     strategy: random
+  #     seed: 42
+
+  #   split:
+  #     type: ratios
+  #     train: 0.8
+  #     val: 0.1
+  #     test: 0.1
+  #   loaders:
+  #     train:
+  #       batch_size: 4
+  #       num_workers: 0
+  #       pin_memory: false
+  #       shuffle: true
+  #       drop_last: false
+  #     val:
+  #       batch_size: 4
+  #       num_workers: 0
+  #       pin_memory: false
+  #       shuffle: false
+  #       drop_last: false
+  #     test:
+  #       batch_size: 4
+  #       num_workers: 0
+  #       pin_memory: false
+  #       shuffle: false
+  #       drop_last: false
+
+
+    # split:
+    #   type: ratios
+    #   train: 0.7
+    #   val: 0.1
+    #   test: 0.2
+
+    # loaders:
+    #   train:
+    #     batch_size: 2
+    #     num_workers: 0
+    #     pin_memory: false
+    #     shuffle: true
+    #     drop_last: true
+    #   val:
+    #     batch_size: 1
+    #     num_workers: 0
+    #     pin_memory: false
+    #     shuffle: false
+    #     drop_last: false
+    #   test:
+    #     batch_size: 1
+    #     num_workers: 0
+    #     pin_memory: false
+    #     shuffle: false
+    #     drop_last: false
+
+  - name: groundwater_2d
+    source:
+      location: local
+      format: hdf5
+      sample_dim: 0
+      path: /workspace/data/gpn_data/groundwater.h5
+      variables:
+        pressure: pressure
+        source: source
+      axis_selection:
+        0:
+          slice: [0, 256, 2]
+        1:
+          slice: [0, 256, 2]
+
+    adapter:
+      type: temporal
+      variable_names: [pressure]
+      data_order: XYT                    # <-- pressure is [X, Y, T] per sample
+      temporal_mode: initial_to_trajectory
+      input_time_index: 0
+      output_time_indices: all
+      flatten_time_to_channels: false
+      benchmark_name: Groundwater
+      physics_name: groundwater_2d
+
+      static_inputs:
+        - variable_name: source
+          data_order: XY                 # source per sample is [X, Y]
+          target: x                      # see "channel-count caveat" below
+
+      extra_channels:
+        - name: grid_txy_custom
+          type: coordinates
+          source: custom
+          axes: [t, x, y]
+          normalize: false
+          target: x
+          ranges:
+            t: [1501714.28571429, 31536000.0]
+            x: [0., 8000.]
+            y: [0., 8000.]
+
+    trajectory_selection:
+      count: 3000
+      strategy: random
+      seed: 42
+
     split:
       type: ratios
       train: 0.8
@@ -274,34 +549,6 @@ tasks:
         pin_memory: false
         shuffle: false
         drop_last: false
-
-
-    split:
-      type: ratios
-      train: 0.7
-      val: 0.1
-      test: 0.2
-
-    loaders:
-      train:
-        batch_size: 2
-        num_workers: 0
-        pin_memory: false
-        shuffle: true
-        drop_last: true
-      val:
-        batch_size: 1
-        num_workers: 0
-        pin_memory: false
-        shuffle: false
-        drop_last: false
-      test:
-        batch_size: 1
-        num_workers: 0
-        pin_memory: false
-        shuffle: false
-        drop_last: false
-
 
 normalization:
   enabled: true
@@ -318,7 +565,7 @@ model:
   projection_layers: 2
   n_modes:
     t: 12
-    x: 24
+    x: 16
   cno_levels: 4
   cno_blocks: 4
 
@@ -329,11 +576,11 @@ training:
   gradient_accumulation_steps: 1
   optimizer:
     optimizer: adamw
-    lr: 0.001
+    lr: 0.0001
     weight_decay: 1.0e-05
   scheduler:
     scheduler: reducelr
-    patience: 2
+    patience: 5
     factor: 0.5
     min_lr: 1.0e-06
 

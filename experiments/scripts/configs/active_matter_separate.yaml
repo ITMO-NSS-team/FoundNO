@@ -1,0 +1,159 @@
+output:
+  root: /workspace/runs
+
+seed:
+  value: 42
+  deterministic: false
+
+inspections:
+  enabled: true
+
+tasks:
+  - name: thewell_active_matter
+    source:
+      location: huggingface
+      format: concat_thewell_hdf5
+      repo_id: polymathic-ai/active_matter
+      cache_dir: D:/TheWell/active_matter/hf_cache
+      field_groups:
+        t0_fields: [concentration]
+        t1_fields: [velocity,]
+        t2_fields: [D, E]
+      axis_selection:
+        0:
+          slice: [0, 81, 1]
+        1:
+          slice: [0, 256, 2]
+        2:
+          slice: [0, 256, 2]
+      files:
+        - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
+
+    adapter:
+      type: temporal
+      variable_name: data
+      data_order: TCHW
+      temporal_mode: initial_to_trajectory
+      input_time_index: 0
+      output_time_indices: all
+      flatten_time_to_channels: false
+      benchmark_name: TheWell
+      physics_name: active_matter
+
+      extra_channels:
+        - name: L_from_data
+          type: constant
+          source: metadata
+          key: L
+          target: x
+
+        - name: alpha_from_data
+          type: constant
+          source: metadata
+          key: alpha
+          target: x
+
+        - name: zeta_from_data
+          type: constant
+          source: metadata
+          key: zeta
+          target: x
+
+        - name: grid_txy_custom
+          type: coordinates
+          source: custom
+          axes: [ t, x, y ]
+          normalize: false
+          target: x
+          ranges:
+            t: [ 0.0, 20. ]
+            x: [ 0.0, 10. ]
+            y: [ 0.0, 10. ]
+
+    split:
+      type: ratios
+      train: 0.8
+      val: 0.1
+      test: 0.1
+
+    loaders:
+      train:
+        batch_size: 4
+        num_workers: 0
+        pin_memory: false
+        shuffle: true
+        drop_last: true
+      val:
+        batch_size: 4
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+      test:
+        batch_size: 4
+        num_workers: 0
+        pin_memory: false
+        shuffle: false
+        drop_last: false
+
+normalization:
+  enabled: true
+  normalize_x: true
+  normalize_y: true
+  device: cuda
+  max_fit_batches: 40
+
+model:
+  type: adapted_cfno # _no_mamba
+  n_dim: 3
+  hidden_channels: 90
+  lifting_layers: 2
+  projection_layers: 2
+  n_modes:
+    t: 12
+    x: 16
+  cno_levels: 4
+  cno_blocks: 4
+
+training:
+  epochs: 10
+  device: cuda
+  train_main_fno: true
+  gradient_accumulation_steps: 1
+  optimizer:
+    optimizer: adamw
+    lr: 0.0001
+    weight_decay: 1.0e-05
+  scheduler:
+    scheduler: reducelr
+    patience: 5
+    factor: 0.5
+    min_lr: 1.0e-06
+
+evaluation:
+  after_training: true
+
+metrics:
+  names:
+    - mse
+    - mae
+    - rmse
+    - nrmse
+    - vrmse
+    - relative_l2
+    - balanced_relative_l2
+    - nmae_range
+    - r2_score
+    - mean_linf_error
+    - max_linf_error
+  physical:
+    - name: spectral_mse
+      tasks: all
+    - name: spectral_nrmse
+      tasks: all
+    - name: band_spectral_mse_2d
+      tasks: all
+    - name: band_spectral_nrmse_2d
+      tasks: all
