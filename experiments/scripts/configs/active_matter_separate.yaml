@@ -14,10 +14,11 @@ tasks:
       location: huggingface
       format: concat_thewell_hdf5
       repo_id: polymathic-ai/active_matter
-      cache_dir: D:/TheWell/active_matter/hf_cache
+      cache_dir: /workspace/data/TheWell/active_matter/hf_cache
+      token_env: HF_TOKEN
       field_groups:
         t0_fields: [concentration]
-        t1_fields: [velocity,]
+        t1_fields: [velocity]
         t2_fields: [D, E]
       axis_selection:
         0:
@@ -27,8 +28,90 @@ tasks:
         2:
           slice: [0, 256, 2]
       files:
+        # train (45 files)
+        - filename: data/train/active_matter_L_10.0_zeta_1.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_1.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_1.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_1.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_1.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_3.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_3.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_3.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_3.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_3.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_5.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_5.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_5.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_5.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_5.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_7.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_7.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_7.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_7.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_7.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_9.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_9.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_9.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_9.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_9.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_11.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_11.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_11.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_11.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_11.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_13.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_13.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_13.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_13.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_13.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_15.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_15.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_15.0_alpha_-3.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_15.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_15.0_alpha_-5.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-1.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-2.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-3.0.hdf5
         - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
+        - filename: data/train/active_matter_L_10.0_zeta_17.0_alpha_-5.0.hdf5
+        # valid (16 files)
+        - filename: data/valid/active_matter_L_10.0_zeta_1.0_alpha_-3.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_1.0_alpha_-4.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_3.0_alpha_-2.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_5.0_alpha_-1.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_5.0_alpha_-4.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_7.0_alpha_-2.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_7.0_alpha_-3.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_9.0_alpha_-1.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_11.0_alpha_-2.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_11.0_alpha_-4.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_13.0_alpha_-2.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_13.0_alpha_-3.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_15.0_alpha_-1.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_15.0_alpha_-4.0.hdf5
+        - filename: data/valid/active_matter_L_10.0_zeta_15.0_alpha_-5.0.hdf5
         - filename: data/valid/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
+        # test (21 files)
+        - filename: data/test/active_matter_L_10.0_zeta_1.0_alpha_-1.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_1.0_alpha_-2.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_3.0_alpha_-3.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_3.0_alpha_-4.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_5.0_alpha_-2.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_5.0_alpha_-3.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_5.0_alpha_-5.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_7.0_alpha_-2.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_7.0_alpha_-5.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_9.0_alpha_-3.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_9.0_alpha_-4.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_11.0_alpha_-1.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_11.0_alpha_-2.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_11.0_alpha_-3.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_11.0_alpha_-4.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_13.0_alpha_-1.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_13.0_alpha_-5.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_15.0_alpha_-2.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_15.0_alpha_-5.0.hdf5
+        - filename: data/test/active_matter_L_10.0_zeta_17.0_alpha_-3.0.hdf5
         - filename: data/test/active_matter_L_10.0_zeta_17.0_alpha_-4.0.hdf5
 
     adapter:
